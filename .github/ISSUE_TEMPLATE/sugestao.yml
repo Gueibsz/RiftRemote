@@ -1,0 +1,33 @@
+name: Sugerir uma melhoria
+description: Ideia de tela, modo de jogo ou função nova
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        O Rift Remote só repassa comandos que você tocou. Sugestões de auto-pick, instalock, leitura de informação oculta ou qualquer coisa que dê vantagem em gameplay não são aceitas, nem recursos que dependam de nuvem ou de conta.
+  - type: textarea
+    id: idea
+    attributes:
+      label: O que você sugere
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Por que é útil
+      description: Que problema resolve ou que ganho traz.
+  - type: dropdown
+    id: where
+    attributes:
+      label: Onde
+      options:
+        - Celular (app Android ou navegador)
+        - Janela do PC
+        - Instalador
+        - Outro
+  - type: input
+    id: mode
+    attributes:
+      label: Modo de jogo (se for específico)
+      description: "Ex.: Arena, ARAM: Desordem, Rift Clássico."

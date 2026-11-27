@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- O PC é acessado por HTTP na rede local (IP muda de casa para casa), então liberamos HTTP.
+     Fora de casa, use o Tailscale (WireGuard, e HTTPS com tailscale serve). -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

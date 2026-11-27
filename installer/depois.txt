@@ -1,0 +1,14 @@
+﻿Pronto! Como usar:
+
+1. Abra o League of Legends e depois o Rift Remote (atalho no Menu Iniciar ou na Área de Trabalho).
+
+2. Na primeira vez, o Windows pode perguntar sobre o Firewall. Marque a rede de casa (Rede privada) e clique em "Permitir acesso". Sem isso, o celular não consegue conectar.
+
+3. Para usar no celular (mesmo Wi-Fi do PC):
+   - Na janela do Rift Remote, clique em "Conectar celular" e aponte a câmera do celular para o QR code.
+   - No Android: abra o link no Chrome e toque em "Baixar app Android". Instale o app, abra e toque em "Ler QR code".
+   - iPhone ou outros: use direto pelo navegador.
+
+Se o celular não conectar: confira se está no mesmo Wi-Fi e se a rede do Windows está como "Rede privada" (Configurações > Rede e Internet).
+
+Fechar a janela do Rift Remote encerra o app.

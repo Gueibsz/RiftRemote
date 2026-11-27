@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: Testes e build (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHON: python
+      PYTHONIOENCODING: utf-8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Instalar Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Dependências
+        shell: pwsh
+        run: python -m pip install -r requirements.txt pyinstaller==6.22.3 esprima==4.0.1
+
+      # Tudo roda contra o mock do cliente do LoL (test/mock_lcu.py): nada depende do jogo,
+      # de administrador ou do estado do PC.
+      - name: Testes de ponta a ponta (código-fonte, mock da LCU)
+        shell: bash
+        run: bash test/run_test.sh
+
+      - name: Testes do instalador e do desinstalador (pasta temporária)
+        shell: pwsh
+        run: python test/test_installer.py
+
+      # Sem a chave de assinatura no CI: o .exe sai sem o APK embutido (o release embute).
+      - name: Build do app do PC (PyInstaller)
+        shell: pwsh
+        run: python build_exe.py
+
+      - name: Testes de ponta a ponta (executável)
+        shell: bash
+        run: AGENT="$(pwd)/dist/RiftRemote.exe" bash test/run_test.sh

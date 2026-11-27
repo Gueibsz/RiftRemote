@@ -1,0 +1,143 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Compilar e criar o release
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.ref_name }}
+      PYTHON: python
+      PYTHONIOENCODING: utf-8
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Instalar Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+
+      - name: Conferir a versão da tag
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path rift_remote.py -Pattern '^VERSION = "([^"]+)"').Matches[0].Groups[1].Value
+          if ("v$ver" -ne $env:TAG) { throw "A tag $env:TAG não bate com VERSION = $ver em rift_remote.py" }
+          "VERSION=$ver" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+
+      - name: Dependências
+        shell: pwsh
+        run: python -m pip install -r requirements.txt pyinstaller==6.22.3 esprima==4.0.1
+
+      - name: Testes (mock da LCU e instalador)
+        shell: bash
+        run: |
+          bash test/run_test.sh
+          python test/test_installer.py
+
+      # A chave de assinatura do APK vem dos secrets do repositório (cadastrados pelo dono).
+      # Sem ela o job para: um APK com outra chave não instala por cima do app já instalado.
+      - name: Chave de assinatura do APK
+        shell: pwsh
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if (-not $env:KS_B64 -or -not $env:KS_PASS) { throw "Secrets ANDROID_KEYSTORE_B64 e ANDROID_KEYSTORE_PASSWORD não configurados." }
+          New-Item -ItemType Directory -Force android/keystore | Out-Null
+          [IO.File]::WriteAllBytes("android/keystore/release.jks", [Convert]::FromBase64String($env:KS_B64))
+          $props = "storeFile=release.jks`nstorePassword=$($env:KS_PASS)`nkeyAlias=riftremote`nkeyPassword=$($env:KS_PASS)`n"
+          [IO.File]::WriteAllText("android/keystore/keystore.properties", $props)
+
+      - name: Ferramentas do Android (JDK 17, SDK, Gradle)
+        shell: pwsh
+        run: python android/setup_toolchain.py
+
+      - name: APK
+        shell: pwsh
+        run: python android/build_apk.py
+
+      - name: App do PC e instalador
+        shell: pwsh
+        run: |
+          python build_exe.py
+          if ($LASTEXITCODE -ne 0) { throw "build_exe falhou" }
+          python build_installer.py
+          if ($LASTEXITCODE -ne 0) { throw "build_installer falhou" }
+
+      - name: Testes de ponta a ponta (executável)
+        shell: bash
+        run: AGENT="$(pwd)/dist/RiftRemote.exe" bash test/run_test.sh
+
+      - name: Pacote e SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $setup = "RiftRemote-Setup-$env:VERSION.exe"
+          Copy-Item "dist/$setup" out/
+          Copy-Item dist/rift-remote.apk out/
+          foreach ($f in @($setup, "rift-remote.apk")) {
+            $hash = (Get-FileHash "out/$f" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $f" | Set-Content -Encoding ascii "out/$f.sha256"
+            Get-Content "out/$f.sha256"
+          }
+          # Impressão digital do certificado que assina o APK (igual em todas as versões).
+          # Opcional: se não der para ler, o release sai sem essa linha.
+          try {
+            $env_json = Get-Content "$env:LOCALAPPDATA/RiftRemoteBuild/env.json" | ConvertFrom-Json
+            $apksigner = Get-ChildItem "$($env_json.ANDROID_HOME)/build-tools" -Recurse -Filter apksigner.bat | Select-Object -First 1
+            $env:JAVA_HOME = $env_json.JAVA_HOME
+            $cert = (& $apksigner.FullName verify --print-certs out/rift-remote.apk | Select-String 'certificate SHA-256 digest: (.+)').Matches[0].Groups[1].Value
+            if ($cert) { "APK_CERT=$cert" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV }
+          } catch { Write-Warning "certificado do APK não lido: $_" }
+          $global:LASTEXITCODE = 0
+
+      - name: Criar o release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $setup = "RiftRemote-Setup-$env:VERSION.exe"
+          $hSetup = (Get-Content "out/$setup.sha256").Split(' ')[0]
+          $hApk = (Get-Content "out/rift-remote.apk.sha256").Split(' ')[0]
+          $certLine = if ($env:APK_CERT) { "- Certificado de assinatura do APK (SHA-256): ``$($env:APK_CERT)``" } else { "" }
+          $notes = @"
+          **Rift Remote $env:TAG**: controle remoto local do cliente do League of Legends pelo celular (Android ou iPhone), para Windows 10/11.
+
+          ### Como instalar
+          1. Baixe **$setup** e execute. Ele instala só para o seu usuário, sem pedir administrador. Para atualizar, rode o instalador novo por cima.
+          2. Abra o League of Legends e o Rift Remote. Na primeira vez, permita o acesso no Firewall do Windows (rede privada).
+          3. Na janela do PC, use **Conectar celular (APK)** no Android ou **Conectar celular (Navegador)** no iPhone. O APK já vem dentro do instalador; o ``rift-remote.apk`` abaixo é o mesmo arquivo, para quem preferir baixar direto.
+
+          ### SHA-256
+          - ``$setup``: ``$hSetup``
+          - ``rift-remote.apk``: ``$hApk``
+          $certLine
+
+          Para conferir no PowerShell: ``Get-FileHash .\$setup -Algorithm SHA256``
+
+          ### Avisos
+          - O instalador **não tem assinatura de código**. O SmartScreen pode mostrar "O Windows protegeu o computador": clique em **Mais informações → Executar assim mesmo**. Confira o SHA-256 antes.
+          - A API local do cliente (LCU) **não é documentada nem garantida pela Riot Games** e pode mudar a qualquer atualização. O uso é **por sua conta e risco**. Rift Remote não é afiliado nem endossado pela Riot Games.
+          - Tudo roda na sua rede local: sem nuvem, sem conta e sem telemetria. O app só repassa comandos que você tocou.
+
+          Código aberto sob a licença MIT.
+          "@
+          $files = Get-ChildItem out -File | ForEach-Object { $_.FullName }
+          gh release create $env:TAG @files --repo $env:GITHUB_REPOSITORY --title "Rift Remote $env:TAG" --notes $notes --verify-tag
+
+      - name: Apagar a chave do runner
+        if: always()
+        shell: pwsh
+        run: Remove-Item -Recurse -Force android/keystore -ErrorAction SilentlyContinue

@@ -1,0 +1,41 @@
+## Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+
+## Builds (PyInstaller, instalador, APK)
+build/
+dist/
+*.spec
+
+## Android
+android/.gradle/
+android/build/
+android/app/build/
+android/.tmp/
+android/local.properties
+# Chave de assinatura do APK: segredo. Guarde uma cópia fora do repositório.
+android/keystore/
+*.jks
+*.keystore
+
+## Dados locais e diagnóstico
+captures/
+*.log
+.rift_remote_token
+
+## Editores e sistema
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+## Arquivos de trabalho local
+.claude/settings.local.json
+.env
+.env.*

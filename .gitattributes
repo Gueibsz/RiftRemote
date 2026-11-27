@@ -1,0 +1,11 @@
+* text=auto
+# Scripts precisam de LF (o bash do CI quebra com CRLF)
+*.sh text eol=lf
+*.py text eol=lf
+*.kts text eol=lf
+*.yml text eol=lf
+# Textos do instalador ficam com CRLF (Bloco de Notas antigo)
+installer/*.txt text eol=crlf
+*.png binary
+*.ico binary
+*.jks binary

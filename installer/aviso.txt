@@ -1,0 +1,16 @@
+﻿Rift Remote: controle remoto do League of Legends pelo celular
+
+O Rift Remote roda no seu PC, junto com o cliente do LoL. Com ele você aceita partidas, busca fila, escolhe e bane campeões, troca feitiços, skins e runas pelo celular (app Android) ou por qualquer navegador na mesma rede Wi-Fi.
+
+AVISO IMPORTANTE
+- O app usa a API local do cliente do LoL (LCU), que NÃO é documentada nem garantida pela Riot Games. Ela pode mudar ou parar de funcionar a qualquer atualização.
+- O uso é por sua conta e risco.
+- O Rift Remote não é afiliado nem endossado pela Riot Games. League of Legends é marca da Riot Games.
+
+O QUE O APP FAZ E NÃO FAZ
+- Só envia ao cliente os comandos que VOCÊ tocou. Não tem escolha automática, instalock, leitura de informação escondida nem nada que dê vantagem no jogo.
+- "Aceitar automaticamente" só funciona se você ligar.
+
+PRIVACIDADE
+- Tudo fica na sua rede: sem nuvem, sem conta, sem telemetria.
+- O app cria uma chave de acesso só sua. O QR code de "Conectar celular" contém essa chave: não mostre nem envie para outras pessoas.

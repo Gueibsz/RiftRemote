@@ -1,0 +1,3 @@
+aiohttp>=3.9
+qrcode>=7.4  # opcional: mostra o QR code no terminal
+pywebview>=5.0  # janela própria no PC (usa o WebView2 do Windows)

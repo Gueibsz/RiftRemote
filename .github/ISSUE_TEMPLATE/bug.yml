@@ -1,0 +1,76 @@
+name: Relatar um bug
+description: Algo não funciona como deveria
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Obrigado por relatar. **Não inclua** o link de pareamento (`?t=...`), o QR code, o arquivo `.rift_remote_token`, nomes de jogadores nem caminhos com o seu usuário.
+        Problemas de segurança: use o relato privado descrito em SECURITY.md, não esta issue.
+  - type: input
+    id: app-version
+    attributes:
+      label: Versão do Rift Remote
+      description: "Aparece no título do instalador (ex.: 2.4.2)."
+    validations:
+      required: true
+  - type: dropdown
+    id: device
+    attributes:
+      label: Onde aconteceu
+      options:
+        - Janela do PC
+        - App Android (APK)
+        - Navegador no Android
+        - iPhone (Safari / Tela de Início)
+        - Instalador ou desinstalador
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Modo de jogo
+      options:
+        - Escolha alternada / ranqueada
+        - Escolha às cegas
+        - Jogo Dinâmico
+        - Rift Clássico
+        - ARAM
+        - "ARAM: Desordem"
+        - Arena
+        - Modo de Treino / personalizada
+        - Fora da seleção de campeões (lobby, fila, fim de jogo)
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Versões do sistema
+      description: "Ex.: Windows 11 23H2 e Android 14 (ou iOS 18)."
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: O que aconteceu
+      description: Tela e botão envolvidos e a mensagem exibida.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Como reproduzir
+      placeholder: |
+        1. Entrar na seleção de campeões de ...
+        2. Tocar em ...
+        3. Ver o erro ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: O que era esperado
+  - type: textarea
+    id: report
+    attributes:
+      label: Relatório de diagnóstico (opcional)
+      description: "O app grava os erros em %LOCALAPPDATA%\\RiftRemote\\captures\\erro-*.json, já sem nomes de jogadores. Anexe o arquivo da hora do problema ou cole um trecho."
+      render: json
