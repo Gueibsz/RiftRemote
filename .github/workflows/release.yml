@@ -89,7 +89,8 @@ jobs:
           Copy-Item dist/rift-remote.apk out/
           foreach ($f in @($setup, "rift-remote.apk")) {
             $hash = (Get-FileHash "out/$f" -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $f" | Set-Content -Encoding ascii "out/$f.sha256"
+            # LF e sem BOM, para o "sha256sum -c" do Linux e do macOS também aceitar.
+            [IO.File]::WriteAllText("$PWD/out/$f.sha256", "$hash  $f`n")
             Get-Content "out/$f.sha256"
           }
           # Impressão digital do certificado que assina o APK (igual em todas as versões).
