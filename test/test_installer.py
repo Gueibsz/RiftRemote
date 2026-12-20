@@ -136,5 +136,22 @@ check("token do pareamento apagado (atual e antigo)", not tok.exists() and not l
 check("pasta do programa apagada", not inst.exists())
 check("não apaga outros arquivos", other.exists())
 
+print("-- desinstalar de uma pasta com outros arquivos (instalado com --dir)")
+inst2 = tmp / "minha pasta"
+inst2.mkdir()
+(inst2 / "RiftRemote.exe").write_text("x")
+mine = inst2 / "meu-arquivo.txt"
+mine.write_text("não apagar")
+sys.modules["winreg"].QueryValueEx = lambda k, n: (str(inst2), 1)
+R.sys.executable = str(inst2 / "RiftRemote.exe")
+R.uninstall(types.SimpleNamespace(silent=True, host="127.0.0.1", port=18999, token_file=str(tok)))
+for _ in range(20):
+    if not (inst2 / "RiftRemote.exe").exists():
+        break
+    time.sleep(1)
+time.sleep(2)  # dá tempo ao cmd de tentar o rmdir
+check("apaga o RiftRemote.exe", not (inst2 / "RiftRemote.exe").exists())
+check("não apaga os outros arquivos da pasta", mine.exists() and inst2.exists())
+
 print(f"\n== Instalador: {ok} ok, {fail} falha(s)")
 sys.exit(1 if fail else 0)

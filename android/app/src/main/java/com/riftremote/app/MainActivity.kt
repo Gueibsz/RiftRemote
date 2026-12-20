@@ -64,12 +64,49 @@ class MainActivity : Activity() {
         prefs = Prefs(this)
         actionBar?.setBackgroundDrawable(ColorDrawable(BG))
         RemoteService.channels(this)
+        if (handlePairIntent(intent)) return
         if (prefs.paired) {
-            openRemote()
+            // Confere o PC (sem enviar o token) antes de abrir a página: o IP salvo pode ser de outro aparelho agora.
+            reconnect()
             startNotifications()
         } else {
             showPairing(null)
         }
+    }
+
+    // singleTask: com o app já aberto, o QR lido pela câmera chega aqui.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handlePairIntent(intent)
+    }
+
+    /**
+     * QR de pareamento lido pela câmera (riftremote://pair?u=...): pareia na hora.
+     * Se o app já estiver pareado com OUTRO PC, pergunta antes (um link qualquer não troca o PC escondido).
+     */
+    private fun handlePairIntent(i: Intent?): Boolean {
+        val data = i?.data ?: return false
+        if (data.scheme?.lowercase() != PairLink.APP_SCHEME) return false
+        setIntent(Intent(i).setData(null))  // não pareia de novo se a tela for recriada
+        val raw = data.toString()
+        val link = PairLink.parse(raw)
+        if (link == null) {
+            showPairing("Esse código não é um link do Rift Remote.")
+            return true
+        }
+        if (prefs.paired && link.token != prefs.token) {
+            if (web == null) showPairing(null)  // aberto pelo link: tela de fundo enquanto o diálogo pergunta
+            AlertDialog.Builder(this)
+                .setTitle("Parear com outro PC?")
+                .setMessage("Este celular está pareado com outro PC. Trocar para o PC em ${link.host}:${link.port}?")
+                .setPositiveButton("Trocar") { _, _ -> pair(raw) }
+                .setNegativeButton("Cancelar") { _, _ -> reconnect() }
+                .setCancelable(false)
+                .show()
+        } else {
+            pair(raw)
+        }
+        return true
     }
 
     override fun onResume() {
@@ -178,7 +215,7 @@ class MainActivity : Activity() {
         val link = PairLink.parse(raw) ?: return showPairing("Esse código não é um link do Rift Remote.")
         screen("Conectando…", "${link.host}:${link.port}")
         thread {
-            val id = Api.ping(link.baseUrl, link.token)
+            val id = Api.verify(link.baseUrl, link.token)
             main.post {
                 if (id == null) {
                     showPairing("Não consegui falar com o PC em ${link.host}:${link.port}. O Rift Remote está aberto no PC?")
@@ -197,7 +234,7 @@ class MainActivity : Activity() {
     private fun reconnect() {
         screen("Procurando o PC…", "Tentando ${prefs.host}:${prefs.port} e procurando no Wi-Fi.")
         thread {
-            val ok = Api.ping(prefs.baseUrl, prefs.token) == prefs.pcId || Discovery.relocate(prefs)
+            val ok = Api.verify(prefs.baseUrl, prefs.token) == prefs.pcId || Discovery.relocate(prefs)
             main.post { if (ok) openRemote() else showOffline() }
         }
     }

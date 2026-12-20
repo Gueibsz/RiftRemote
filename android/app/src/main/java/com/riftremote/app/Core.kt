@@ -9,6 +9,10 @@ import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.SocketTimeoutException
 import java.net.URL
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 /** Dados do PC pareado, guardados só neste celular (armazenamento privado do app). */
 class Prefs(ctx: Context) {
@@ -41,13 +45,24 @@ class Prefs(ctx: Context) {
     }
 }
 
-/** Link do QR code do PC: http://IP:PORTA/?t=TOKEN */
+/**
+ * Link do QR code do PC: http://IP:PORTA/?t=TOKEN, ou riftremote://pair?u=<esse link> (o QR de
+ * pareamento do app: lido pela câmera do celular, abre o app direto).
+ */
 data class PairLink(val scheme: String, val host: String, val port: Int, val token: String) {
     val baseUrl: String get() = "$scheme://$host:$port"
 
     companion object {
+        const val APP_SCHEME = "riftremote"
+
         fun parse(raw: String): PairLink? {
             val uri = runCatching { Uri.parse(raw.trim()) }.getOrNull() ?: return null
+            if (uri.scheme?.lowercase() == APP_SCHEME) {
+                if (uri.host != "pair") return null
+                val inner = uri.getQueryParameter("u") ?: return null
+                if (inner.trim().lowercase().startsWith("$APP_SCHEME:")) return null  // sem link dentro de link
+                return parse(inner)
+            }
             val scheme = uri.scheme?.lowercase() ?: return null
             if (scheme != "http" && scheme != "https") return null
             val host = uri.host?.takeIf { it.isNotEmpty() } ?: return null
@@ -59,17 +74,28 @@ data class PairLink(val scheme: String, val host: String, val port: Int, val tok
 }
 
 object Api {
-    /** Confere o token e devolve o id do PC (ou null se não respondeu / token errado). */
-    fun ping(baseUrl: String, token: String): String? = try {
-        val c = (URL("$baseUrl/api/ping").openConnection() as HttpURLConnection).apply {
+    private val random = SecureRandom()
+
+    /**
+     * Confere se o endereço é mesmo o PC pareado, SEM enviar o token: manda um desafio aleatório
+     * e o PC responde com o HMAC dele usando o token. Devolve o id do PC, ou null se não respondeu
+     * ou não provou que conhece o token (ex.: outro aparelho da rede se passando pelo PC).
+     */
+    fun verify(baseUrl: String, token: String): String? = try {
+        val nonce = ByteArray(16).also { random.nextBytes(it) }.joinToString("") { "%02x".format(it) }
+        val c = (URL("$baseUrl/api/hello?n=$nonce").openConnection() as HttpURLConnection).apply {
             connectTimeout = 4000
             readTimeout = 4000
-            setRequestProperty("X-Token", token)
+            instanceFollowRedirects = false
         }
         try {
             if (c.responseCode == 200) {
                 val j = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
-                if (j.optString("app") == "rift-remote") j.optString("id").ifEmpty { null } else null
+                val expected = proof(token, nonce)
+                val got = j.optString("proof").toByteArray()
+                if (j.optString("app") == "rift-remote" && MessageDigest.isEqual(got, expected.toByteArray()))
+                    j.optString("id").ifEmpty { null }
+                else null
             } else null
         } finally {
             c.disconnect()
@@ -78,8 +104,18 @@ object Api {
         null
     }
 
-    /** POST de um comando (ex.: /api/accept). Devolve o código HTTP, ou -1 se não conectou. */
-    fun post(baseUrl: String, token: String, path: String): Int = try {
+    /** Mesmo cálculo do PC (pc_proof em rift_remote.py). */
+    fun proof(token: String, nonce: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(token.toByteArray(), "HmacSHA256"))
+        return mac.doFinal("rift-remote-hello:$nonce".toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+
+    /**
+     * POST de um comando (ex.: /api/accept). Devolve true só se o PC respondeu 2xx E o cliente do LoL
+     * aceitou: o PC responde 200 com {"ok": false} quando o cliente recusa o comando.
+     */
+    fun post(baseUrl: String, token: String, path: String): Boolean = try {
         val c = (URL(baseUrl + path).openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             connectTimeout = 4000
@@ -90,12 +126,15 @@ object Api {
         }
         try {
             c.outputStream.use { it.write("{}".toByteArray()) }
-            c.responseCode
+            if (c.responseCode in 200..299) {
+                val j = JSONObject(c.inputStream.bufferedReader().use { it.readText() })
+                j.optBoolean("ok", false)
+            } else false
         } finally {
             c.disconnect()
         }
     } catch (e: Exception) {
-        -1
+        false
     }
 }
 
@@ -140,9 +179,14 @@ object Discovery {
     /** Procura o PC já pareado (mesmo id) e atualiza o endereço salvo. */
     fun relocate(prefs: Prefs): Boolean {
         val id = prefs.pcId.ifEmpty { return false }
-        val pc = find().firstOrNull { it.id == id } ?: return false
-        if (Api.ping("${prefs.scheme}://${pc.host}:${pc.port}", prefs.token) != id) return false
-        prefs.updateAddress(pc.host, pc.port)
-        return true
+        // Qualquer aparelho da rede pode responder com o id (ele é público): só aceita o endereço
+        // que provar que conhece o token, sem que o token seja enviado a ele.
+        for (pc in find().filter { it.id == id }) {
+            if (Api.verify("${prefs.scheme}://${pc.host}:${pc.port}", prefs.token) == id) {
+                prefs.updateAddress(pc.host, pc.port)
+                return true
+            }
+        }
+        return false
     }
 }

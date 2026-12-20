@@ -52,7 +52,7 @@ O app Android (`rift-remote.apk`) já vem dentro do instalador e também está n
 
 **Android, com o app (recomendado)**
 1. No mesmo Wi-Fi do PC, clique em **Conectar celular (APK)** na janela do Rift Remote. Na etapa **1 · Baixar o app**, aponte a câmera para o QR code e instale o `rift-remote.apk`. O Android vai pedir para permitir a instalação: Configurações → Instalar apps desconhecidos.
-2. Na janela do PC, toque em **2 · Parear**. No celular, abra o **Rift Remote**, toque em **Ler QR code** e aponte para o código.
+2. Na janela do PC, toque em **2 · Parear** e aponte a **câmera** do celular para o código: toque no link e o **Rift Remote** abre e pareia sozinho. A janela do PC mostra **Celular pareado** e fecha o código. (Se a câmera não oferecer abrir o link, abra o app e toque em **Ler QR code**.)
 3. Permita as notificações e, quando o app perguntar, deixe-o rodar **sem restrição de bateria**. Sem isso, o Android pode fechá-lo em segundo plano.
 
 Das próximas vezes, basta abrir o Rift Remote no PC. O celular reconecta sozinho, mesmo se o IP do PC mudar, porque procura o PC no Wi-Fi.
@@ -71,7 +71,7 @@ No app: a notificação de partida encontrada tem **Aceitar** e **Recusar** (fun
 - **Fila:** fila atual, rotas (ranqueada/normal), campeões do Jogo Dinâmico, **Buscar / Cancelar busca**.
 - **Seleção de campeões:** bans, planejamento, escolha e confirmação, com **🎲 Aleatório** em todos os modos.
 - **Seu campeão:** feitiços do modo, skins e cromas, e runas (trocar de página, aplicar uma recomendada ou editar).
-- **Trocas:** rota e ordem de escolha num painel compacto; troca de campeão no ARAM e na Desordem.
+- **Trocas:** um cartão **Solicitações de troca** no fim da seleção, com rota e ordem de escolha e a troca de campeão do ARAM e da Desordem. Um pedido recebido também aparece como atalho no topo.
 - **Convites, Jogar de novo e Reconectar.**
 - **Janela do PC:** só configurações (**Aceitar automaticamente**, **Testar som e vibração**, **Conectar celular**). Fechar a janela encerra o app.
 
@@ -83,7 +83,7 @@ No app: a notificação de partida encontrada tem **Aceitar** e **Recusar** (fun
 | Menu / Lobby | Fila atual, rotas (ranqueada/normal), campeões do Jogo Dinâmico, Buscar / Cancelar busca |
 | Procurando | Tempo na fila e botão Cancelar |
 | Partida encontrada | Aceitar / Recusar e depois "aguardando os outros" |
-| Seleção de campeões | Modo da partida, temporizador, seu time, bans, trocas e, na sua vez, a grade de campeões. Tocar = selecionar (hover); **Confirmar** = travar, depois de confirmar na janela. Feitiços, skin e runas no cartão do seu campeão |
+| Seleção de campeões | De cima para baixo: modo e temporizador; as **escolhas dos campeões** (na sua vez, a grade, e depois seu time, o inimigo e os bans); **sua escolha** (feitiços, skin e runas); e as **solicitações de troca**. Na sua vez, uma faixa **"Sua vez de escolher!"** (ou de banir) pisca no topo com o tempo restante. Tocar = selecionar (hover); **Confirmar** = travar, depois de confirmar na janela |
 | Em partida / fim de jogo | Card simples |
 
 O toggle **Aceitar automaticamente** fica na própria tela.
@@ -208,7 +208,8 @@ senão `C:\Riot Games\League of Legends\lockfile` (e `D:\...`),
 2. Rode `RiftRemote.exe --ntfy-topic lol-k38fh2x9`.
 
 Os tópicos do ntfy.sh são públicos para quem souber o nome; a mensagem diz só "Partida
-encontrada!" ou "Sua vez!". É o único recurso que sai da sua rede, e só se você ligar.
+encontrada!", "Sua vez!" ou "Convite para jogar" (sem o nome de quem convidou). É o único recurso
+que sai da sua rede, e só se você ligar.
 
 ## Acesso fora de casa (Tailscale)
 
@@ -246,6 +247,10 @@ A procura automática pelo Wi-Fi não funciona pelo Tailscale; nele o endereço 
   `/lol-game-data/assets/`; nenhuma outra rota da LCU é exposta.
 - **Descoberta no Wi-Fi** (UDP 8788): o PC responde só com a porta, o nome do computador e um id
   derivado do token por hash. O token não sai por ela, e o celular só se conecta a um PC já pareado.
+  Antes de mandar o token a um endereço, o app Android pede ao PC que prove conhecê-lo (desafio
+  aleatório respondido com HMAC em `/api/hello`): outro aparelho da rede que se passe pelo PC não
+  recebe o token.
+- **Log:** o link com o token não é gravado no arquivo de log; o pareamento fica na janela do PC.
 - **HTTP na rede local:** a conexão em casa não é criptografada; o app Android permite HTTP por
   isso. Fora de casa use o Tailscale (WireGuard, e HTTPS com `tailscale serve`).
 - **LCU:** o certificado do cliente do LoL é ignorado só na conexão com `127.0.0.1`. A senha da LCU
@@ -327,7 +332,7 @@ Verifica:
 - feitiços por modo, skins, runas (validação da página, página fixa, recomendadas) e o proxy de imagens;
 - gravação de diagnóstico e relatório automático de erros sem dados pessoais;
 - WebSocket;
-- ping, descoberta UDP e download do APK;
+- ping, desafio do app Android (`/api/hello`), descoberta UDP e download do APK;
 - nenhum 500 com o LoL fechado, e reconexão;
 - logs sem senha;
 - sintaxe do JS da página (`node --check`, ou `esprima` sem Node).

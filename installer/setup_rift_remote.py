@@ -169,18 +169,18 @@ def gui(args):
                        activeforeground=fg, font=("Segoe UI", 10)).pack(anchor="w")
 
     label = "Instalar" if not old else ("Atualizar" if old != ver else "Reinstalar")
+    folder = Path(args.dir) if args.dir else DEFAULT_DIR
 
     def done():
         if v_open.get():
-            subprocess.Popen([str(DEFAULT_DIR / EXE)], cwd=str(DEFAULT_DIR), close_fds=True)
+            subprocess.Popen([str(folder / EXE)], cwd=str(folder), close_fds=True)
         root.destroy()
 
     def do_install():
         b_ok.configure(state="disabled", text="Instalando…")
         root.update()
         try:
-            install(payload_path(args.payload), Path(args.dir) if args.dir else DEFAULT_DIR, v_desk.get(),
-                    not args.no_shortcuts)
+            install(payload_path(args.payload), folder, v_desk.get(), not args.no_shortcuts)
         except PermissionError:
             messagebox.showerror(APP, "O Rift Remote está aberto. Feche a janela dele e clique em Instalar de novo.")
             b_ok.configure(state="normal", text=label)
@@ -190,7 +190,7 @@ def gui(args):
             b_ok.configure(state="normal", text=label)
             return
         opts.pack_forget()
-        sub.configure(text=f"Versão {ver} instalada em {DEFAULT_DIR if not args.dir else args.dir}")
+        sub.configure(text=f"Versão {ver} instalada em {folder}")
         show(text("depois.txt"))
         b_ok.configure(state="normal", text="Concluir", command=done)
         b_no.pack_forget()
