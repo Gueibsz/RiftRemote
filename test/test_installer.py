@@ -49,6 +49,41 @@ check("textos do aviso e do pós-instalação", "conta e risco" in S.text("aviso
 check("texto sem linhas em branco duplicadas", "\n\n\n" not in S.text("aviso.txt") and "\r" not in S.text("aviso.txt"))
 check("comando de atalho escapa aspas", S.ps_quote("a'b") == "'a''b'")
 
+print("-- atualização pelo botão do app (--update PID)")
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.5)"])
+t0 = time.monotonic()
+check("espera o app antigo fechar", S.wait_pid(child.pid, timeout=20) and time.monotonic() - t0 >= 0.5)
+check("processo que já fechou não trava", S.wait_pid(child.pid, timeout=5))
+opened = []
+S.run_app = lambda target: opened.append(target)
+upd_dir = tmp / "atualizar"
+upd_dir.mkdir()
+(upd_dir / S.EXE).write_bytes(b"MZ versao antiga")
+rc = S.update(types.SimpleNamespace(update=child.pid, dir=str(upd_dir), payload=str(payload), no_shortcuts=False))
+check("instala por cima na mesma pasta", rc == 0 and (upd_dir / S.EXE).read_bytes() == payload.read_bytes())
+check("abre a versão nova", opened == [upd_dir / S.EXE])
+calls.pop("register", None)
+fails = iter([PermissionError(), PermissionError()])
+real_install = S.install
+
+
+def flaky_install(*a):
+    e = next(fails, None)
+    if e:
+        raise e
+    return real_install(*a)
+
+
+real_sleep = time.sleep
+S.install, time.sleep = flaky_install, (lambda s: None)
+opened.clear()
+try:
+    rc = S.update(types.SimpleNamespace(update=child.pid, dir=str(upd_dir), payload=str(payload), no_shortcuts=True))
+finally:
+    S.install, time.sleep = real_install, real_sleep
+check("tenta de novo enquanto o .exe antigo está preso", rc == 0 and opened == [upd_dir / S.EXE])
+child.wait()
+
 print("-- janela do instalador (abre, confere e fecha sem clicar)")
 try:
     import tkinter as tk

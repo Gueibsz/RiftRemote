@@ -338,6 +338,7 @@ class Companion:
         self.assets = {}       # imagens do cliente (cache)
         self.names = {}        # summonerId -> nome (só para convites recebidos)
         self.app_logins = 0    # entradas do app Android com o token (pareamento detectado pela janela do PC)
+        self.updating = False  # atualização em andamento (botão "Atualizar" da janela do PC)
 
     # ---- estado --------------------------------------------------------
     def dump(self):
@@ -924,6 +925,104 @@ def app_pair_url(pair_url):
     return APP_SCHEME + "://pair?u=" + quote(pair_url, safe="")
 
 
+# ----------------------------------------------------------------------------
+# Atualização (botão na janela do PC): só procura quando você clica.
+# ----------------------------------------------------------------------------
+UPDATE_REPO = "Gueibsz/RiftRemote"
+# RIFT_REMOTE_UPDATE_API: outra fonte do "último release" (usada nos testes, com o mock)
+UPDATE_API = os.environ.get("RIFT_REMOTE_UPDATE_API") or f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+UPDATE_DL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
+UPDATE_HEADERS = {"User-Agent": "rift-remote-updater", "Accept": "application/vnd.github+json"}
+UPDATE_MAX_BYTES = 300 * 1024 * 1024
+
+
+def version_tuple(v):
+    """'v2.4.2' ou '2.4.2' -> (2, 4, 2); qualquer outra coisa -> None."""
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def pick_release(rel):
+    """Do JSON do release do GitHub: versão e os links do instalador e do .sha256 dele (ou None)."""
+    if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+        return None
+    ver = version_tuple(rel.get("tag_name"))
+    if not ver:
+        return None
+    v = ".".join(map(str, ver))
+    name = f"RiftRemote-Setup-{v}.exe"
+    assets = {a.get("name"): a for a in rel.get("assets") or [] if isinstance(a, dict)}
+    exe, sha = assets.get(name) or {}, assets.get(name + ".sha256") or {}
+    return {"version": v, "name": name, "exe": exe.get("browser_download_url") or "",
+            "sha": sha.get("browser_download_url") or ""}
+
+
+def installed_dir():
+    """Pasta do .exe em execução, se for a registrada pelo instalador (só nela dá para atualizar sozinho)."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as k:
+            loc = Path(winreg.QueryValueEx(k, "InstallLocation")[0]).resolve()
+    except OSError:
+        return None
+    here = Path(sys.executable).resolve().parent
+    return here if here == loc and (here / "RiftRemote.exe").exists() else None
+
+
+async def fetch_release():
+    """Último release publicado. Devolve (release, erro)."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), headers=UPDATE_HEADERS) as s:
+            async with s.get(UPDATE_API) as r:
+                if r.status != 200:
+                    return None, f"o GitHub respondeu {r.status}"
+                rel = pick_release(await r.json(content_type=None))
+                return (rel, None) if rel else (None, "o último release não tem o instalador")
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        log("falha ao procurar atualização:", safe_err(e))
+        return None, "sem conexão com o GitHub"
+
+
+async def download_update(rel, folder):
+    """Baixa o instalador do release e confere o SHA-256 publicado junto. Devolve o caminho do arquivo.
+    Erro (ValueError, OSError, aiohttp) se o download falhar ou o SHA-256 não conferir."""
+    folder = Path(folder)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=900, sock_read=60),
+                                     headers=UPDATE_HEADERS) as s:
+        async with s.get(rel["sha"]) as r:
+            r.raise_for_status()
+            text = (await r.content.read(4096)).decode("ascii", "replace")
+        m = re.match(r"\s*([0-9a-fA-F]{64})\b", text)
+        if not m:
+            raise ValueError("o arquivo .sha256 do release é inválido")
+        expected = m.group(1).lower()
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in folder.glob("RiftRemote-Setup-*"):  # sobras de atualizações anteriores
+            old.unlink(missing_ok=True)
+        part, final = folder / (rel["name"] + ".part"), folder / rel["name"]
+        h, size = hashlib.sha256(), 0
+        try:
+            async with s.get(rel["exe"]) as r:
+                r.raise_for_status()
+                with open(part, "wb") as f:
+                    async for chunk in r.content.iter_chunked(1 << 16):
+                        size += len(chunk)
+                        if size > UPDATE_MAX_BYTES:
+                            raise ValueError("o instalador baixado é grande demais")
+                        h.update(chunk)
+                        f.write(chunk)
+            if h.hexdigest() != expected:
+                raise ValueError("o SHA-256 do instalador baixado não confere")
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+    os.replace(part, final)
+    return final
+
+
 def find_apk():
     """APK do app Android: embutido no .exe ou gerado pelo build do projeto."""
     here = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
@@ -1139,7 +1238,8 @@ def make_app(comp: Companion, token: str, pair_url=None, http_port=8787, discove
             return web.Response(text=LOCKED_HTML, content_type="text/html", status=401)
         if not authed(request):
             return web.Response(text=LOCKED_HTML, content_type="text/html", status=401)
-        return web.Response(text=INDEX_HTML.replace("__PAGE_ID__", PAGE_ID), content_type="text/html",
+        return web.Response(text=INDEX_HTML.replace("__PAGE_ID__", PAGE_ID).replace("__VERSION__", VERSION),
+                            content_type="text/html",
                             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                                      "Referrer-Policy": "no-referrer"})
 
@@ -1610,6 +1710,50 @@ def make_app(comp: Companion, token: str, pair_url=None, http_port=8787, discove
                                      "view": str(b.get("view") or "")[:40]}, key=msg)
         return web.json_response({"ok": True})
 
+    # ---- atualização (janela do PC) ------------------------------------------------------
+    async def update_check(request):
+        """Procura o último release no GitHub (só quando o botão é clicado)."""
+        rel, err = await fetch_release()
+        if err:
+            return web.json_response({"ok": False, "error": err}, status=503)
+        cur = version_tuple(VERSION)
+        return web.json_response({"ok": True, "current": VERSION, "latest": rel["version"],
+                                  "newer": version_tuple(rel["version"]) > cur,
+                                  "canInstall": installed_dir() is not None and bool(rel["exe"] and rel["sha"])})
+
+    async def update_install(request):
+        """Baixa o instalador do último release, confere o SHA-256 e o roda: ele espera este app
+        fechar, instala por cima na mesma pasta e abre a versão nova."""
+        if comp.updating:
+            raise conflict("a atualização já está em andamento")
+        folder = installed_dir()
+        if not folder:
+            raise conflict("a atualização automática só funciona no Rift Remote instalado pelo instalador")
+        rel, err = await fetch_release()
+        if err:
+            return web.json_response({"ok": False, "error": err}, status=503)
+        if version_tuple(rel["version"]) <= version_tuple(VERSION):
+            raise conflict("você já está na versão mais recente")
+        # Só baixa do próprio repositório no GitHub (HTTPS); o SHA-256 vem do mesmo release.
+        if not (rel["exe"].startswith(UPDATE_DL_PREFIX) and rel["sha"].startswith(UPDATE_DL_PREFIX)):
+            raise conflict("o release não tem o instalador no endereço esperado")
+        comp.updating = True
+        try:
+            log("baixando a versão", rel["version"])
+            setup = await download_update(rel, APP_DIR / "update")
+            # PYINSTALLER_RESET_ENVIRONMENT: o instalador (também PyInstaller) não herda a pasta temporária deste .exe.
+            subprocess.Popen([str(setup), "--update", str(os.getpid()), "--dir", str(folder)], cwd=str(setup.parent),
+                             env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+                             creationflags=0x00000008 | 0x00000200, close_fds=True)  # DETACHED | NEW_PROCESS_GROUP
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError) as e:
+            comp.updating = False
+            log("a atualização falhou:", safe_err(e))
+            msg = str(e) if isinstance(e, ValueError) else "não consegui baixar a versão nova"
+            return web.json_response({"ok": False, "error": msg}, status=502)
+        log("instalador da versão", rel["version"], "aberto; o Rift Remote fecha para ele instalar")
+        asyncio.get_running_loop().call_later(1.5, os._exit, 0)  # fecha a janela e solta o .exe
+        return web.json_response({"ok": True, "version": rel["version"]})
+
     async def capture(request):
         comp.capture = bool((await body(request)).get("on"))
         log("gravação de diagnóstico:", "ligada" if comp.capture else "desligada", "->", comp.capture_dir)
@@ -1627,6 +1771,8 @@ def make_app(comp: Companion, token: str, pair_url=None, http_port=8787, discove
         web.get("/api/ping", ping),
         web.get("/api/hello", hello),
         web.get("/api/paired", paired),
+        web.get("/api/update/check", update_check),
+        web.post("/api/update/install", update_install),
         web.get("/download/" + APK_NAME, download_apk),
         web.get("/api/champs", champs),
         web.get("/api/icon/{cid}", icon),
@@ -2215,6 +2361,11 @@ body.pc .col{display:contents!important}
     <div class="sw"><div><b>Aceitar automaticamente</b><p class="mut">Aceita a partida assim que ela é encontrada.</p></div>
       <label class="toggle"><input type="checkbox" id="auto" aria-label="Aceitar automaticamente"><span></span></label></div>
     <button class="linkbtn" id="testAlert">Testar som e vibração</button>
+  </section>
+  <section class="card o6" id="updCard" hidden>
+    <div class="sw"><div><b>Atualizações</b><p class="mut" id="updTxt">Versão __VERSION__ instalada.</p></div></div>
+    <div class="col2"><button class="ghost" id="updCheck">Procurar atualização</button>
+      <button class="gold" id="updGo" hidden></button></div>
   </section>
   <section class="card o6" id="pairCard">
     <div class="sw"><div><b>Usar no celular</b><p class="mut">iPhone ou Android: pelo navegador. Android: também pelo app, que avisa com a tela bloqueada.</p></div></div>
@@ -2866,6 +3017,31 @@ $('#pairClose').onclick = () => { stopPairWatch(); $('#pair').hidden = true; };
 // No celular (tela estreita e touch) o cartão de conexão não é útil.
 if (window.matchMedia('(pointer:coarse) and (max-width:700px)').matches) $('#pairCard').hidden = true;
 if (location.hash === '#pair'){ history.replaceState(null, '', '/'); openPair('web'); }
+
+// Atualização (só na janela do PC): procura o último release no GitHub só quando você clica.
+if (PC) $('#updCard').hidden = false;
+$('#updCheck').onclick = async () => {
+  const b = $('#updCheck'); b.disabled = true; $('#updGo').hidden = true;
+  $('#updTxt').textContent = 'Procurando a versão mais recente…';
+  const r = await api('/api/update/check');
+  b.disabled = false;
+  if (!r){ $('#updTxt').textContent = 'Não consegui verificar agora. Confira a internet e tente de novo.'; return; }
+  if (!r.newer){ $('#updTxt').textContent = 'Você já tem a versão mais recente (' + r.current + ').'; return; }
+  $('#updTxt').textContent = 'Versão ' + r.latest + ' disponível (você tem a ' + r.current + ').';
+  if (r.canInstall){ $('#updGo').textContent = 'Atualizar para ' + r.latest; $('#updGo').dataset.v = r.latest; $('#updGo').hidden = false; }
+  else $('#updTxt').textContent += ' Baixe o instalador novo na página de Releases do projeto.';
+};
+$('#updGo').onclick = () => {
+  const v = $('#updGo').dataset.v;
+  confirmBox('/?asset=icon-192', 'Atualizar para ' + v + '?',
+    'O Rift Remote baixa a versão nova, fecha, instala e abre de novo sozinho. O celular reconecta sozinho.', async () => {
+      $('#updGo').disabled = $('#updCheck').disabled = true;
+      $('#updTxt').textContent = 'Baixando a versão ' + v + '… (pode levar um minuto)';
+      const r = await api('/api/update/install', {});
+      if (r && r.ok) $('#updTxt').textContent = 'Instalando… o Rift Remote vai fechar e abrir de novo.';
+      else { $('#updGo').disabled = $('#updCheck').disabled = false; $('#updTxt').textContent = 'A atualização não deu certo. Tente de novo.'; }
+    });
+};
 
 // No Chrome do Android (fora do app), oferece o APK se o PC tiver um para entregar.
 const IN_APP = /RiftRemoteApp/.test(navigator.userAgent);

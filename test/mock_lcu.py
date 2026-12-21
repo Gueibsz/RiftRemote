@@ -17,6 +17,7 @@ Uso: python test/mock_lcu.py --port 18790 --lockfile /caminho/lockfile [--passwo
 import argparse
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import struct
@@ -658,6 +659,8 @@ def make_app(password):
         web.get("/mock/calls", mock_calls),
         web.delete("/mock/calls", mock_calls),
         web.get("/mock/session", mock_session),
+        web.get("/mock/release", mock_release),
+        web.get("/mock/dl/{name}", mock_download),
     ])
 
     async def close_sockets(app):
@@ -666,6 +669,33 @@ def make_app(password):
 
     app.on_shutdown.append(close_sockets)
     return app
+
+
+# Release falso do GitHub (botão "Atualizar" do PC): RIFT_REMOTE_UPDATE_API=http://.../mock/release
+MOCK_RELEASE_VERSION = "99.0.0"
+MOCK_SETUP = b"MZ instalador falso do teste"
+
+
+async def mock_release(request):
+    v, base = MOCK_RELEASE_VERSION, f"http://{request.host}/mock/dl/"
+    name = f"RiftRemote-Setup-{v}.exe"
+    return web.json_response({
+        "tag_name": "v" + v, "draft": False, "prerelease": False,
+        "html_url": f"https://github.com/exemplo/RiftRemote/releases/tag/v{v}",
+        "assets": [{"name": name, "browser_download_url": base + "setup.exe", "size": len(MOCK_SETUP)},
+                   {"name": name + ".sha256", "browser_download_url": base + "setup.exe.sha256", "size": 90}],
+    })
+
+
+async def mock_download(request):
+    name = request.match_info["name"]
+    if name == "setup.exe":
+        return web.Response(body=MOCK_SETUP, content_type="application/octet-stream")
+    if name == "setup.exe.sha256":
+        return web.Response(text=hashlib.sha256(MOCK_SETUP).hexdigest() + "  setup.exe\n")
+    if name == "errado.sha256":
+        return web.Response(text="0" * 64 + "  setup.exe\n")
+    raise web.HTTPNotFound()
 
 
 def main():

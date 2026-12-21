@@ -46,7 +46,9 @@ Aceite partidas, busque ou cancele a fila e faça bans e escolhas pelo celular. 
    - *"O Windows protegeu o computador"*: **Mais informações → Executar assim mesmo**. O instalador não tem assinatura de código paga.
 3. Abra o League of Legends e o **Rift Remote**. Na primeira vez, o Firewall do Windows pergunta: marque a rede que você usa em casa e clique em **Permitir**.
 
-O app Android (`rift-remote.apk`) já vem dentro do instalador e também está no release, com o SHA-256 e a impressão digital do certificado de assinatura. Para atualizar, rode o instalador novo por cima: não precisa desinstalar.
+O app Android (`rift-remote.apk`) já vem dentro do instalador e também está no release, com o SHA-256 e a impressão digital do certificado de assinatura.
+
+**Atualizar:** na janela do Rift Remote, clique em **Procurar atualização**. Se houver versão nova, clique em **Atualizar para X.Y.Z**: o app baixa o instalador do release no GitHub, confere o SHA-256 publicado junto, fecha, instala por cima na mesma pasta e abre de novo sozinho (o celular reconecta sozinho). O app só consulta o GitHub quando você clica. Também dá para rodar o instalador novo por cima, à mão: não precisa desinstalar. O APK novo vai dentro do instalador: no celular, instale-o de novo pelo **Conectar celular (APK)** quando a versão do app Android mudar.
 
 ### 📱 Conectar o celular
 
@@ -208,8 +210,8 @@ senão `C:\Riot Games\League of Legends\lockfile` (e `D:\...`),
 2. Rode `RiftRemote.exe --ntfy-topic lol-k38fh2x9`.
 
 Os tópicos do ntfy.sh são públicos para quem souber o nome; a mensagem diz só "Partida
-encontrada!", "Sua vez!" ou "Convite para jogar" (sem o nome de quem convidou). É o único recurso
-que sai da sua rede, e só se você ligar.
+encontrada!", "Sua vez!" ou "Convite para jogar" (sem o nome de quem convidou). Junto com o botão
+**Procurar atualização** (só quando você clica), é o único recurso que sai da sua rede, e só se você ligar.
 
 ## Acesso fora de casa (Tailscale)
 
@@ -232,6 +234,9 @@ A procura automática pelo Wi-Fi não funciona pelo Tailscale; nele o endereço 
 ## 🔒 Segurança e privacidade
 
 - **Tudo local:** sem servidor de terceiros, sem conta, sem banco de dados, sem telemetria.
+  A exceção é o botão **Procurar atualização**: só quando clicado, ele consulta o último release
+  em `api.github.com` (sem enviar dados seus além do pedido em si) e, ao atualizar, baixa o instalador
+  de `github.com/Gueibsz/RiftRemote/releases`, conferindo o SHA-256 antes de rodá-lo.
   As notificações do app Android vêm direto do PC, sem Firebase.
 - **Token:** aleatório, salvo em `~/.rift_remote_token` com permissão 600 (o token de
   `~/.league_companion_token` é aproveitado). É exigido em todas as rotas, exceto `/`. A comparação
