@@ -52,7 +52,7 @@ from urllib.parse import quote, urlparse
 import aiohttp
 from aiohttp import web
 
-VERSION = "2.4.2"
+VERSION = "2.5.0"
 LOCKFILE_CANDIDATES = [
     r"C:\Riot Games\League of Legends\lockfile",
     r"D:\Riot Games\League of Legends\lockfile",

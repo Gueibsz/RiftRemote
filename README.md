@@ -40,7 +40,7 @@ Aceite partidas, busque ou cancele a fila e faça bans e escolhas pelo celular. 
 
 1. Baixe o **`RiftRemote-Setup-<versão>.exe`** na página de [Releases](https://github.com/Gueibsz/RiftRemote/releases/latest) e confira o SHA-256 publicado junto:
    ```powershell
-   Get-FileHash .\RiftRemote-Setup-2.4.2.exe -Algorithm SHA256
+   Get-FileHash .\RiftRemote-Setup-2.5.0.exe -Algorithm SHA256
    ```
 2. Execute o instalador e clique em **Instalar**. Ele instala só para o seu usuário, sem pedir administrador, e cria o atalho no Menu Iniciar (e, se quiser, na Área de Trabalho).
    - *"O Windows protegeu o computador"*: **Mais informações → Executar assim mesmo**. O instalador não tem assinatura de código paga.
