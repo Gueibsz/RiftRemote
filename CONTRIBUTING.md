@@ -25,8 +25,9 @@ O CI roda esses mesmos testes em cada push e pull request na `main`.
 - **Só repassar comandos que o usuário tocou.** Nada de auto-pick, instalock, leitura de
   informação oculta (ex.: escolhas ou intenções do time inimigo) ou qualquer coisa que dê vantagem
   em gameplay. Aceitar a partida automaticamente só como toggle explícito.
-- **Tudo na rede local.** Nada de servidor, conta, telemetria ou serviço na nuvem. O único recurso
-  que sai da rede (`--ntfy-topic`) é opcional e desligado por padrão.
+- **Tudo na rede local.** Nada de servidor, conta, telemetria ou serviço na nuvem. Só saem da rede
+  o `--ntfy-topic` (opcional e desligado por padrão) e o botão **Procurar atualização** da janela do
+  PC, que consulta o GitHub apenas quando é clicado. Nada pode procurar atualização sozinho.
 - **Privacidade:** não mostrar nem gravar nomes, ids de jogadores ou chat (os relatórios de
   diagnóstico passam por `scrub`).
 - Toda rota nova exige o token, valida os parâmetros contra o que o cliente oferece naquele momento

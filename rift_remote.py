@@ -30,6 +30,7 @@ import asyncio
 import base64
 import collections
 import hashlib
+import hmac
 import json
 import traceback
 import os
@@ -51,7 +52,7 @@ from urllib.parse import quote, urlparse
 import aiohttp
 from aiohttp import web
 
-VERSION = "2.4.2"
+VERSION = "2.5.0"
 LOCKFILE_CANDIDATES = [
     r"C:\Riot Games\League of Legends\lockfile",
     r"D:\Riot Games\League of Legends\lockfile",
@@ -73,9 +74,13 @@ LEGACY_TOKEN_FILE = Path.home() / ".league_companion_token"  # nome antigo do ap
 DISCOVERY_PORT = 8788  # UDP: o app Android procura o PC na rede local
 DISCOVERY_MAGIC = b"RIFTREMOTE?"
 APK_NAME = "rift-remote.apk"
+APP_SCHEME = "riftremote"  # link riftremote://pair?u=... abre o app Android (ver AndroidManifest.xml)
+APP_UA = "RiftRemoteApp"   # marca que o app Android põe no User-Agent da página
 # RIFT_REMOTE_DATA: pasta de dados alternativa (usada nos testes do instalador)
 APP_DIR = Path(os.environ.get("RIFT_REMOTE_DATA") or Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "RiftRemote")
 PROC_SCAN_INTERVAL = 10.0  # segundos entre buscas pelo processo LeagueClientUx
+PUSH_TIMEOUT = 3.0  # segundos para entregar o estado a um celular antes de desistir dele
+HELLO_RE = re.compile(r"[A-Za-z0-9_-]{16,128}")  # nonce do desafio do app Android (/api/hello)
 
 # Modos (gameMode do cliente). O app se adapta pelo que a sessão informa; estes nomes só são
 # usados quando o cliente não manda o nome da fila.
@@ -332,6 +337,8 @@ class Companion:
         self.perk_data = None  # estilos e runas (cache)
         self.assets = {}       # imagens do cliente (cache)
         self.names = {}        # summonerId -> nome (só para convites recebidos)
+        self.app_logins = 0    # entradas do app Android com o token (pareamento detectado pela janela do PC)
+        self.updating = False  # atualização em andamento (botão "Atualizar" da janela do PC)
 
     # ---- estado --------------------------------------------------------
     def dump(self):
@@ -345,11 +352,17 @@ class Companion:
             return
         self._last_json = dumped
         self.state = new_state
-        for ws in list(self.clients):
-            try:
-                await ws.send_str(dumped)
-            except Exception:
+        # Em paralelo e com prazo: um celular com a conexão morta (Wi-Fi caiu) não pode segurar a
+        # atualização dos outros nem atrasar a próxima (ex.: partida encontrada / aceitar automaticamente).
+        clients = list(self.clients)
+        results = await asyncio.gather(*(asyncio.wait_for(ws.send_str(dumped), PUSH_TIMEOUT) for ws in clients),
+                                       return_exceptions=True)
+        for ws, res in zip(clients, results):
+            if isinstance(res, BaseException):
                 self.clients.discard(ws)
+                t = asyncio.create_task(ws.close())
+                self._tasks.add(t)
+                t.add_done_callback(self._tasks.discard)
 
     async def push_offline(self):
         await self.push({"connected": False, "phase": "None"})
@@ -443,8 +456,9 @@ class Companion:
             gm = ((i.get("gameConfig") or {}).get("gameMode") or "").upper()
             out.append({"id": str(i["invitationId"]), "from": name or "Um amigo",
                         "queue": (q or {}).get("description") or (q or {}).get("name") or MODE_NAMES.get(gm, "")})
+            # O push do ntfy passa por um tópico público: vai sem o nome de quem convidou.
             await self.notify_once(f"invite:{i['invitationId']}", "Convite para jogar",
-                                   f"{name or 'Um amigo'} te convidou" + (f" ({out[-1]['queue']})" if out[-1]["queue"] else ""))
+                                   "Você recebeu um convite" + (f" ({out[-1]['queue']})" if out[-1]["queue"] else ""))
         return out
 
     # ---- modo de jogo ----------------------------------------------------
@@ -772,7 +786,9 @@ class Companion:
         self._notified.add(key)
         if not self.args.ntfy_topic:
             return
-        asyncio.create_task(self._send_ntfy(title, msg))
+        t = asyncio.create_task(self._send_ntfy(title, msg))
+        self._tasks.add(t)  # sem referência, o Python pode descartar a tarefa antes de terminar
+        t.add_done_callback(self._tasks.discard)
 
     async def _send_ntfy(self, title, msg):
         try:
@@ -894,9 +910,117 @@ def save_token(path, t):
 
 def pc_id(token):
     """Identificador público do PC: deixa o celular reconhecer o mesmo PC sem expor o token."""
-    import hashlib
-
     return hashlib.sha256(("rift-remote:" + token).encode()).hexdigest()[:16]
+
+
+def pc_proof(token, nonce):
+    """Resposta ao desafio do app Android: prova que este PC conhece o token sem enviá-lo.
+    O celular só manda o token a um endereço que respondeu certo (o id do PC é público e
+    qualquer aparelho da rede poderia se passar pelo PC na descoberta UDP)."""
+    return hmac.new(token.encode(), ("rift-remote-hello:" + nonce).encode(), hashlib.sha256).hexdigest()
+
+
+def app_pair_url(pair_url):
+    """Link do QR de pareamento do app Android: a câmera do celular abre o app, que pareia sozinho."""
+    return APP_SCHEME + "://pair?u=" + quote(pair_url, safe="")
+
+
+# ----------------------------------------------------------------------------
+# Atualização (botão na janela do PC): só procura quando você clica.
+# ----------------------------------------------------------------------------
+UPDATE_REPO = "Gueibsz/RiftRemote"
+# RIFT_REMOTE_UPDATE_API: outra fonte do "último release" (usada nos testes, com o mock)
+UPDATE_API = os.environ.get("RIFT_REMOTE_UPDATE_API") or f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+UPDATE_DL_PREFIX = f"https://github.com/{UPDATE_REPO}/releases/download/"
+UPDATE_HEADERS = {"User-Agent": "rift-remote-updater", "Accept": "application/vnd.github+json"}
+UPDATE_MAX_BYTES = 300 * 1024 * 1024
+
+
+def version_tuple(v):
+    """'v2.4.2' ou '2.4.2' -> (2, 4, 2); qualquer outra coisa -> None."""
+    m = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", str(v or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def pick_release(rel):
+    """Do JSON do release do GitHub: versão e os links do instalador e do .sha256 dele (ou None)."""
+    if not isinstance(rel, dict) or rel.get("draft") or rel.get("prerelease"):
+        return None
+    ver = version_tuple(rel.get("tag_name"))
+    if not ver:
+        return None
+    v = ".".join(map(str, ver))
+    name = f"RiftRemote-Setup-{v}.exe"
+    assets = {a.get("name"): a for a in rel.get("assets") or [] if isinstance(a, dict)}
+    exe, sha = assets.get(name) or {}, assets.get(name + ".sha256") or {}
+    return {"version": v, "name": name, "exe": exe.get("browser_download_url") or "",
+            "sha": sha.get("browser_download_url") or ""}
+
+
+def installed_dir():
+    """Pasta do .exe em execução, se for a registrada pelo instalador (só nela dá para atualizar sozinho)."""
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, UNINSTALL_KEY) as k:
+            loc = Path(winreg.QueryValueEx(k, "InstallLocation")[0]).resolve()
+    except OSError:
+        return None
+    here = Path(sys.executable).resolve().parent
+    return here if here == loc and (here / "RiftRemote.exe").exists() else None
+
+
+async def fetch_release():
+    """Último release publicado. Devolve (release, erro)."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), headers=UPDATE_HEADERS) as s:
+            async with s.get(UPDATE_API) as r:
+                if r.status != 200:
+                    return None, f"o GitHub respondeu {r.status}"
+                rel = pick_release(await r.json(content_type=None))
+                return (rel, None) if rel else (None, "o último release não tem o instalador")
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as e:
+        log("falha ao procurar atualização:", safe_err(e))
+        return None, "sem conexão com o GitHub"
+
+
+async def download_update(rel, folder):
+    """Baixa o instalador do release e confere o SHA-256 publicado junto. Devolve o caminho do arquivo.
+    Erro (ValueError, OSError, aiohttp) se o download falhar ou o SHA-256 não conferir."""
+    folder = Path(folder)
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=900, sock_read=60),
+                                     headers=UPDATE_HEADERS) as s:
+        async with s.get(rel["sha"]) as r:
+            r.raise_for_status()
+            text = (await r.content.read(4096)).decode("ascii", "replace")
+        m = re.match(r"\s*([0-9a-fA-F]{64})\b", text)
+        if not m:
+            raise ValueError("o arquivo .sha256 do release é inválido")
+        expected = m.group(1).lower()
+        folder.mkdir(parents=True, exist_ok=True)
+        for old in folder.glob("RiftRemote-Setup-*"):  # sobras de atualizações anteriores
+            old.unlink(missing_ok=True)
+        part, final = folder / (rel["name"] + ".part"), folder / rel["name"]
+        h, size = hashlib.sha256(), 0
+        try:
+            async with s.get(rel["exe"]) as r:
+                r.raise_for_status()
+                with open(part, "wb") as f:
+                    async for chunk in r.content.iter_chunked(1 << 16):
+                        size += len(chunk)
+                        if size > UPDATE_MAX_BYTES:
+                            raise ValueError("o instalador baixado é grande demais")
+                        h.update(chunk)
+                        f.write(chunk)
+            if h.hexdigest() != expected:
+                raise ValueError("o SHA-256 do instalador baixado não confere")
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+    os.replace(part, final)
+    return final
 
 
 def find_apk():
@@ -1076,7 +1200,7 @@ def make_app(comp: Companion, token: str, pair_url=None, http_port=8787, discove
 
     @web.middleware
     async def auth_mw(request, handler):
-        if request.path == "/":
+        if request.path in ("/", "/api/hello"):  # /api/hello não recebe nem revela o token
             return await handler(request)
         # O download do APK aceita ?t= porque o gerenciador de downloads do Android pode não mandar o cookie.
         via_query = request.path == "/download/" + APK_NAME and secrets.compare_digest(
@@ -1103,6 +1227,8 @@ def make_app(comp: Companion, token: str, pair_url=None, http_port=8787, discove
         t = request.query.get("t")
         if t is not None:
             if secrets.compare_digest(t.encode(), token.encode()):
+                if APP_UA in request.headers.get("User-Agent", ""):
+                    comp.app_logins += 1  # a janela do PC mostra "Celular pareado" (ver /api/paired)
                 resp = web.HTTPFound("/#pair" if request.query.get("pair") == "1"
                                      else "/#pc" if request.query.get("view") == "pc" else "/")
                 resp.set_cookie("lc", token, max_age=60 * 60 * 24 * 365, httponly=True,
@@ -1112,7 +1238,8 @@ def make_app(comp: Companion, token: str, pair_url=None, http_port=8787, discove
             return web.Response(text=LOCKED_HTML, content_type="text/html", status=401)
         if not authed(request):
             return web.Response(text=LOCKED_HTML, content_type="text/html", status=401)
-        return web.Response(text=INDEX_HTML.replace("__PAGE_ID__", PAGE_ID), content_type="text/html",
+        return web.Response(text=INDEX_HTML.replace("__PAGE_ID__", PAGE_ID).replace("__VERSION__", VERSION),
+                            content_type="text/html",
                             headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                                      "Referrer-Policy": "no-referrer"})
 
@@ -1145,10 +1272,27 @@ def make_app(comp: Companion, token: str, pair_url=None, http_port=8787, discove
                 pair_cache["apkUrl"] = f"{u.scheme}://{u.netloc}/download/{APK_NAME}?t={token}"
                 pair_cache["apkSvg"] = await asyncio.to_thread(qr_svg, pair_cache["apkUrl"])
             data["apkUrl"], data["apkSvg"] = pair_cache["apkUrl"], pair_cache["apkSvg"]
+        if pair_url:
+            # Pareamento do app Android pela câmera: o link riftremote:// abre o app, que pareia sozinho.
+            if "appSvg" not in pair_cache:
+                pair_cache["appSvg"] = await asyncio.to_thread(qr_svg, app_pair_url(pair_url))
+            data["appSvg"] = pair_cache["appSvg"]
         return web.json_response(data)
+
+    async def paired(request):
+        """Quantas vezes o app Android entrou com o token (a janela do PC detecta o pareamento)."""
+        return web.json_response({"n": comp.app_logins})
 
     async def ping(request):
         return web.json_response({"ok": True, "app": "rift-remote", "id": pc_id(token), "version": VERSION})
+
+    async def hello(request):
+        """Desafio do app Android (sem token): devolve o id do PC e o HMAC do nonce com o token."""
+        nonce = request.query.get("n", "")
+        if not HELLO_RE.fullmatch(nonce):
+            raise bad("desafio inválido")
+        return web.json_response({"app": "rift-remote", "id": pc_id(token), "proof": pc_proof(token, nonce),
+                                  "version": VERSION})
 
     async def download_apk(request):
         apk = find_apk()
@@ -1566,6 +1710,50 @@ def make_app(comp: Companion, token: str, pair_url=None, http_port=8787, discove
                                      "view": str(b.get("view") or "")[:40]}, key=msg)
         return web.json_response({"ok": True})
 
+    # ---- atualização (janela do PC) ------------------------------------------------------
+    async def update_check(request):
+        """Procura o último release no GitHub (só quando o botão é clicado)."""
+        rel, err = await fetch_release()
+        if err:
+            return web.json_response({"ok": False, "error": err}, status=503)
+        cur = version_tuple(VERSION)
+        return web.json_response({"ok": True, "current": VERSION, "latest": rel["version"],
+                                  "newer": version_tuple(rel["version"]) > cur,
+                                  "canInstall": installed_dir() is not None and bool(rel["exe"] and rel["sha"])})
+
+    async def update_install(request):
+        """Baixa o instalador do último release, confere o SHA-256 e o roda: ele espera este app
+        fechar, instala por cima na mesma pasta e abre a versão nova."""
+        if comp.updating:
+            raise conflict("a atualização já está em andamento")
+        folder = installed_dir()
+        if not folder:
+            raise conflict("a atualização automática só funciona no Rift Remote instalado pelo instalador")
+        rel, err = await fetch_release()
+        if err:
+            return web.json_response({"ok": False, "error": err}, status=503)
+        if version_tuple(rel["version"]) <= version_tuple(VERSION):
+            raise conflict("você já está na versão mais recente")
+        # Só baixa do próprio repositório no GitHub (HTTPS); o SHA-256 vem do mesmo release.
+        if not (rel["exe"].startswith(UPDATE_DL_PREFIX) and rel["sha"].startswith(UPDATE_DL_PREFIX)):
+            raise conflict("o release não tem o instalador no endereço esperado")
+        comp.updating = True
+        try:
+            log("baixando a versão", rel["version"])
+            setup = await download_update(rel, APP_DIR / "update")
+            # PYINSTALLER_RESET_ENVIRONMENT: o instalador (também PyInstaller) não herda a pasta temporária deste .exe.
+            subprocess.Popen([str(setup), "--update", str(os.getpid()), "--dir", str(folder)], cwd=str(setup.parent),
+                             env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"),
+                             creationflags=0x00000008 | 0x00000200, close_fds=True)  # DETACHED | NEW_PROCESS_GROUP
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, OSError) as e:
+            comp.updating = False
+            log("a atualização falhou:", safe_err(e))
+            msg = str(e) if isinstance(e, ValueError) else "não consegui baixar a versão nova"
+            return web.json_response({"ok": False, "error": msg}, status=502)
+        log("instalador da versão", rel["version"], "aberto; o Rift Remote fecha para ele instalar")
+        asyncio.get_running_loop().call_later(1.5, os._exit, 0)  # fecha a janela e solta o .exe
+        return web.json_response({"ok": True, "version": rel["version"]})
+
     async def capture(request):
         comp.capture = bool((await body(request)).get("on"))
         log("gravação de diagnóstico:", "ligada" if comp.capture else "desligada", "->", comp.capture_dir)
@@ -1581,6 +1769,10 @@ def make_app(comp: Companion, token: str, pair_url=None, http_port=8787, discove
         web.get("/api/state", get_state),
         web.get("/api/pair", pair),
         web.get("/api/ping", ping),
+        web.get("/api/hello", hello),
+        web.get("/api/paired", paired),
+        web.get("/api/update/check", update_check),
+        web.post("/api/update/install", update_install),
         web.get("/download/" + APK_NAME, download_apk),
         web.get("/api/champs", champs),
         web.get("/api/icon/{cid}", icon),
@@ -1802,12 +1994,14 @@ def uninstall(args):
         except OSError:
             pass
     here = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else None
-    # Só apaga a pasta do programa se for exatamente a registrada pelo instalador e onde este .exe está.
+    # Só mexe na pasta do programa se for exatamente a registrada pelo instalador e onde este .exe está.
     if location and here and here == location.resolve() and (here / "RiftRemote.exe").exists():
         # O .exe em uso não pode se apagar: um cmd separado tenta por até ~30 s, até o app fechar de vez.
-        q = f'"{here}"'
-        subprocess.Popen(f'cmd /c for /L %i in (1,1,30) do @(if exist {q} (ping 127.0.0.1 -n 2 >nul & '
-                         f'rmdir /s /q {q} 2>nul))',
+        # Apaga só os arquivos do Rift Remote e depois a pasta, se ela ficar vazia (rmdir sem /s):
+        # instalado com --dir numa pasta com outras coisas, nada além do app é apagado.
+        exe, new, folder = (f'"{here / "RiftRemote.exe"}"', f'"{here / "RiftRemote.exe.novo"}"', f'"{here}"')
+        subprocess.Popen(f'cmd /c for /L %i in (1,1,30) do @((if exist {exe} (ping 127.0.0.1 -n 2 >nul & '
+                         f'del /f /q {exe} {new} 2>nul)) & rmdir {folder} 2>nul)',
                          creationflags=0x08000000 | 0x00000008, close_fds=True)
     tell("Rift Remote desinstalado.", args.silent)
 
@@ -1848,16 +2042,22 @@ def main():
     if log_path:
         print(f"\n===== {time.strftime('%Y-%m-%d %H:%M:%S')} =====")
     print(f"\nRift Remote {VERSION}")
-    print("Abra este link no celular ou no PC:\n\n  " + url + "\n")
-    try:
-        import qrcode  # opcional
+    if log_path:
+        # Saída indo para arquivo: o link com o token não vai para o log (alguém pode mandá-lo
+        # para pedir ajuda). O pareamento fica na janela do PC, em "Conectar celular".
+        print("Para parear o celular, use \"Conectar celular\" na janela do Rift Remote.\n"
+              "Link: " + url.replace(token, "…") + "\n")
+    else:
+        print("Abra este link no celular ou no PC:\n\n  " + url + "\n")
+        try:
+            import qrcode  # opcional
 
-        qr = qrcode.QRCode(border=1)
-        qr.add_data(url)
-        qr.print_ascii(invert=True)
-    except Exception:
-        print("(instale 'qrcode' para ver um QR code aqui: pip install qrcode)")
-    print("Não compartilhe o link: quem o tiver controla seu cliente.")
+            qr = qrcode.QRCode(border=1)
+            qr.add_data(url)
+            qr.print_ascii(invert=True)
+        except Exception:
+            print("(instale 'qrcode' para ver um QR code aqui: pip install qrcode)")
+        print("Não compartilhe o link: quem o tiver controla seu cliente.")
 
     if use_window:
         print("Abrindo a janela do Rift Remote. Fechar a janela encerra o app.\n", flush=True)
@@ -1936,7 +2136,19 @@ h1{font-size:17px;margin:0;color:var(--gold);letter-spacing:.08em}
 .layout{display:flex;flex-direction:column;gap:12px}
 .col{display:contents}
 .card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px}
-.o0{order:0}.o1{order:1}.o2{order:2}.o3{order:3}.o4{order:4}
+.o0{order:0}.o1{order:1}.o2{order:2}.o3{order:3}.o4{order:4}.o5{order:5}.o6{order:6}
+/* Sua vez: faixa fixa no topo, piscando, até você confirmar */
+.turn{position:sticky;top:calc(env(safe-area-inset-top) + 6px);z-index:6;display:flex;align-items:center;justify-content:center;gap:12px;
+  text-align:center;font-size:22px;font-weight:850;letter-spacing:.05em;text-transform:uppercase;border-radius:16px;padding:14px 12px;
+  background:var(--gold);color:#1a1405;border:2px solid var(--gold);cursor:pointer;animation:turnBlink .8s ease-in-out infinite alternate}
+.turn.ban{background:var(--bad);border-color:var(--bad);color:#fff;animation-name:turnBlinkBan}
+.turn .tt{font-variant-numeric:tabular-nums;font-size:20px;opacity:.85}
+@keyframes turnBlink{from{background:var(--gold);color:#1a1405;box-shadow:0 0 0 0 #c8aa6e00}
+  to{background:#2a2110;color:var(--gold);box-shadow:0 0 22px 4px #c8aa6e88}}
+@keyframes turnBlinkBan{from{background:var(--bad);color:#fff;box-shadow:0 0 0 0 #e5484d00}
+  to{background:#2a1418;color:#ff8a8a;box-shadow:0 0 22px 4px #e5484d88}}
+@media (prefers-reduced-motion:reduce){.turn{animation-duration:1.6s}}
+.paired{color:var(--ok);font-size:22px;font-weight:800;text-align:center;margin:18px 0 6px}
 .big{font-size:22px;font-weight:750;margin:0 0 4px}
 .mut{color:var(--mut);font-size:14px;margin:0}
 h3{font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);margin:14px 0 8px}
@@ -2099,17 +2311,12 @@ body.pc .col{display:contents!important}
     <p class="mut" id="rcSub"></p>
     <div class="row" id="rcBtns"><button class="ok pulse" id="acc">Aceitar</button><button class="bad" id="dec" style="flex:0 0 38%">Recusar</button></div></section>
 
+  <div id="turnBanner" class="turn o1" role="alert" hidden><span id="turnTxt">Sua vez de escolher!</span><span class="tt" id="turnTime"></span></div>
   <section id="csHead" class="card o1" hidden>
     <div class="tags"><span class="tag" id="csMode" hidden></span><span class="tag side" id="csSide" hidden></span></div>
     <div class="sw"><div><p class="big" id="csTitle"></p><p class="mut" id="csSub"></p></div><div class="timer" id="timer"></div></div>
-    <div class="swaps" id="swapsIn"></div></section>
+    <button class="linkbtn" id="swapHint" hidden>🔄 Você recebeu um pedido de troca · ver</button></section>
 
-  <section id="swapPanel" class="card o2" hidden>
-    <h3 style="margin-top:0">Trocas</h3>
-    <div class="swapcols">
-      <div id="swapLaneCol"><p class="colh">Rota</p><div id="swapLane"></div></div>
-      <div id="swapPickCol"><p class="colh">Ordem de escolha</p><div id="swapPick"></div></div>
-    </div></section>
   <section id="pickPanel" class="card o2" hidden>
     <p class="mut" id="pickNote" hidden style="margin-bottom:10px"></p>
     <input type="search" id="q" placeholder="Buscar campeão…" autocomplete="off" enterkeyhint="search">
@@ -2126,7 +2333,15 @@ body.pc .col{display:contents!important}
     <div class="row" id="igRow" hidden><button class="gold" id="igBtn"></button></div></section>
  </div>
  <div class="col">
-  <section id="mePanel" class="card o3" hidden>
+  <!-- Ordem da seleção: escolhas dos campeões (acima e aqui), sua escolha, solicitações de troca. -->
+  <section id="teamPanel" class="card o3" hidden>
+    <h3 id="teamT">Seu time</h3><div class="team" id="team"></div>
+    <div id="enemyBox"><h3>Time inimigo</h3><div class="team" id="enemy"></div></div>
+    <div class="bansRow" id="bansBox"><div><h3>Seus bans</h3><div class="bans" id="bansMine"></div></div>
+      <div style="text-align:right"><h3>Bans inimigos</h3><div class="bans" id="bansTheirs" style="justify-content:flex-end"></div></div></div>
+  </section>
+  <section id="mePanel" class="card o4" hidden>
+    <h3>Sua escolha</h3>
     <div class="me-card"><div id="meIcon"></div><div style="min-width:0"><p class="big" id="meName" style="font-size:19px"></p><p class="mut" id="meSub"></p></div></div>
     <div class="tools">
       <button class="tool" id="tSpells" hidden><span class="ic" id="tSpellsIc"></span>Feitiços</button>
@@ -2134,19 +2349,25 @@ body.pc .col{display:contents!important}
       <button class="tool" id="tRunes" hidden><span class="ic" id="tRunesIc"></span><span id="tRunesT">Runas</span></button>
     </div>
   </section>
-  <section id="teamPanel" class="card o3" hidden>
-    <h3 id="teamT">Seu time</h3><div class="team" id="team"></div>
-    <div class="swaps" id="swapsOut"></div>
-    <div id="enemyBox"><h3>Time inimigo</h3><div class="team" id="enemy"></div></div>
-    <div class="bansRow" id="bansBox"><div><h3>Seus bans</h3><div class="bans" id="bansMine"></div></div>
-      <div style="text-align:right"><h3>Bans inimigos</h3><div class="bans" id="bansTheirs" style="justify-content:flex-end"></div></div></div>
-  </section>
-  <section class="card o4">
+  <section id="swapPanel" class="card o5" hidden>
+    <h3 style="margin-top:0">Solicitações de troca</h3>
+    <div class="swaps" id="swapsIn"></div>
+    <div class="swapcols" id="swapCols">
+      <div id="swapLaneCol"><p class="colh">Rota</p><div id="swapLane"></div></div>
+      <div id="swapPickCol"><p class="colh">Ordem de escolha</p><div id="swapPick"></div></div>
+    </div>
+    <div class="swaps" id="swapsOut"></div></section>
+  <section class="card o6">
     <div class="sw"><div><b>Aceitar automaticamente</b><p class="mut">Aceita a partida assim que ela é encontrada.</p></div>
       <label class="toggle"><input type="checkbox" id="auto" aria-label="Aceitar automaticamente"><span></span></label></div>
     <button class="linkbtn" id="testAlert">Testar som e vibração</button>
   </section>
-  <section class="card o4" id="pairCard">
+  <section class="card o6" id="updCard" hidden>
+    <div class="sw"><div><b>Atualizações</b><p class="mut" id="updTxt">Versão __VERSION__ instalada.</p></div></div>
+    <div class="col2"><button class="ghost" id="updCheck">Procurar atualização</button>
+      <button class="gold" id="updGo" hidden></button></div>
+  </section>
+  <section class="card o6" id="pairCard">
     <div class="sw"><div><b>Usar no celular</b><p class="mut">iPhone ou Android: pelo navegador. Android: também pelo app, que avisa com a tela bloqueada.</p></div></div>
     <div class="col2"><button class="ghost" id="pairBtn">Conectar celular (Navegador)</button>
       <button class="ghost" id="pairApkBtn">Conectar celular (APK)</button></div>
@@ -2172,7 +2393,9 @@ body.pc .col{display:contents!important}
     <div class="seg"><button id="apkS1" class="on">1 · Baixar o app</button><button id="apkS2">2 · Parear</button></div>
     <p class="mut" id="apkTxt1">Aponte a câmera do Android para o código, baixe e instale o <b>rift-remote.apk</b>
     (se o celular pedir, permita instalar apps desta fonte). Depois toque em <b>2 · Parear</b>.</p>
-    <p class="mut" id="apkTxt2" hidden>Abra o app <b>Rift Remote</b> no celular, toque em <b>Ler QR code</b> e aponte para este código.</p>
+    <p class="mut" id="apkTxt2" hidden>Com o app instalado, aponte a <b>câmera</b> do celular para este código e toque no link:
+    o <b>Rift Remote</b> abre e pareia sozinho. (Ou, no app, toque em <b>Ler QR code</b>.)</p>
+    <p class="paired" id="apkOk" hidden>✓ Celular pareado!</p>
     <p class="warn" id="apkNone" hidden>Esta versão do Rift Remote não trouxe o APK. Use <b>Conectar celular (Navegador)</b>.</p></div>
   <div id="pairQr" class="qr"></div>
   <p class="mut" id="pairUrl" style="word-break:break-all;font-size:12px"></p>
@@ -2189,7 +2412,7 @@ const POS = {top:'Topo', jungle:'Selva', middle:'Meio', bottom:'Atirador', utili
 const LANES = ['TOP','JUNGLE','MIDDLE','BOTTOM','UTILITY'];
 const VIEW = {None:'menu', Lobby:'lobby', Matchmaking:'queue', ReadyCheck:'rc', ChampSelect:'cs',
   GameStart:'ig', InProgress:'ig', Reconnect:'ig', WaitingForStats:'end', PreEndOfGame:'end', EndOfGame:'end'};
-const CARDS = ['invites','offline','menu','lobby','queue','rc','csHead','swapPanel','pickPanel','benchPanel','mePanel','teamPanel','ig'];
+const CARDS = ['invites','offline','menu','lobby','queue','rc','turnBanner','csHead','swapPanel','pickPanel','benchPanel','mePanel','teamPanel','ig'];
 const KIND = {draft:'Escolha alternada', blind:'Escolha às cegas', aram:'ARAM', mayhem:'ARAM: Desordem', arena:'Arena',
   classicrift:'Rift Clássico', swiftplay:'Jogo Dinâmico', classic:"Summoner's Rift", other:''};
 const SWAP_TXT = {trade:'Trocar de campeão', pickOrder:'Trocar a ordem de escolha', position:'Trocar de rota'};
@@ -2367,6 +2590,7 @@ function renderCS(c){
   const m = c.mine, plan = !m && c.intent, kind = (c.mode && c.mode.kind) || 'other';
   const benchOn = !!c.bench;
   const cards = ['csHead', 'teamPanel'];
+  if (m) cards.push('turnBanner');
   if (m || plan) cards.push('pickPanel');
   if (benchOn || (c.reroll && c.reroll.allowed)) cards.push('benchPanel');
   if (c.me.championId || c.me.hover || c.spellOptions.length || c.runes) cards.push('mePanel');
@@ -2392,6 +2616,7 @@ function renderCS(c){
     if (m && m.championId) sel = m.championId;
     if (plan && c.intent.championId) sel = c.intent.championId;
     $('#csTitle').textContent = plan ? 'Planejamento' : ban ? 'Sua vez de banir' : 'Sua vez de escolher';
+    if (m){ $('#turnTxt').textContent = ban ? 'Sua vez de banir!' : 'Sua vez de escolher!'; $('#turnBanner').classList.toggle('ban', ban); }
     $('#csSub').textContent = plan ? (sel ? 'Intenção: ' + cname(sel) + ' (os aliados veem)' : 'Mostre ao time o que pretende jogar')
       : sel ? 'Selecionado: ' + cname(sel) : 'Toque em um campeão';
     $('#lockRow').hidden = false;
@@ -2445,8 +2670,8 @@ function swapBtn(s){
 function renderSwapPanel(c){
   const pos = c.swaps.filter(s => s.kind === 'position'), pick = c.swaps.filter(s => s.kind === 'pickOrder');
   const on = pos.length > 0 || pick.length > 0;
-  $('#swapPanel').hidden = !on;
-  if (!on) return;
+  $('#swapCols').hidden = !on;
+  if (!on) return false;
   const find = (list, cell) => list.find(s => s.cell === cell);
   const row = (label, me, s) => '<div class="srow' + (me ? ' me' : '') + '"><span class="lb">' + label + (me ? ' <small>· você</small>' : '') + '</span>' + (me ? '' : swapBtn(s)) + '</div>';
   // Rota: um por lane (Top, JG, Mid, Adc, Sup), na ordem do mapa.
@@ -2458,13 +2683,15 @@ function renderSwapPanel(c){
   const order = (c.pickOrder && c.pickOrder.length ? c.pickOrder : c.myTeam.map(p => p.cell));
   $('#swapPickCol').hidden = !pick.length;
   $('#swapPick').innerHTML = order.map((cell, i) => row('#' + (i + 1), !!(byCell[cell] || {}).me, find(pick, cell))).join('');
-  document.querySelector('.swapcols').classList.toggle('one', !pos.length || !pick.length);
+  $('#swapCols').classList.toggle('one', !pos.length || !pick.length);
   const inc = pos.concat(pick).filter(s => s.state === 'RECEIVED');
   if (inc.length) alertUser('swap' + inc.map(s => s.kind + s.id).join(','));
+  return true;
 }
 
+// Cartão "Solicitações de troca" (último da seleção): pedidos recebidos, rota/ordem e troca de campeão.
 function renderSwaps(c){
-  renderSwapPanel(c);
+  const cols = renderSwapPanel(c);
   const byCell = {}; for (const p of c.myTeam) byCell[p.cell] = p;
   const row = (s, cls, text, btns) => {
     const p = byCell[s.cell] || {};
@@ -2480,7 +2707,12 @@ function renderSwaps(c){
     s.state === 'SENT' ? row(s, '', 'Pedido enviado para <b>' + who(s) + '</b>…', b(s, 'cancel', 'Cancelar', 'ghost'))
     : s.state === 'AVAILABLE' ? row(s, '', SWAP_TXT[s.kind] + ' com <b>' + who(s) + '</b>', b(s, 'request', 'Pedir', 'gold'))
     : '').join('');
+  $('#swapPanel').hidden = !cols && !$('#swapsIn').innerHTML && !$('#swapsOut').innerHTML;
+  $('#swapHint').hidden = !c.swaps.some(s => s.state === 'RECEIVED');
 }
+$('#swapHint').onclick = () => $('#swapPanel').scrollIntoView({block:'start', behavior:'smooth'});
+// Tocar na faixa "Sua vez" leva à lista de campeões.
+$('#turnBanner').onclick = () => $('#pickPanel').scrollIntoView({block:'start', behavior:'smooth'});
 document.addEventListener('click', e => {
   const el = e.target.closest('button[data-verb]'); if (!el) return;
   api('/api/swap', {kind:el.dataset.kind, id:+el.dataset.id, verb:el.dataset.verb});
@@ -2757,16 +2989,59 @@ function apkStep(n){
   $('#apkNone').hidden = !!p.apk || !p.url; $('#apkS1').disabled = !has;
   $('#apkS1').classList.toggle('on', n === 1); $('#apkS2').classList.toggle('on', n === 2);
   $('#apkTxt1').hidden = n !== 1 || !has; $('#apkTxt2').hidden = n !== 2;
-  if (n === 1 && has) pairShow(p.apkSvg, p.apkUrl); else pairShow(p.svg, p.url);
+  $('#apkOk').hidden = true;
+  // Etapa 2: o QR riftremote:// abre o app pela câmera e pareia sozinho.
+  if (n === 1 && has) pairShow(p.apkSvg, p.apkUrl); else pairShow(p.appSvg || p.svg, p.url);
+}
+// Enquanto o "Conectar celular (APK)" está aberto, a janela percebe quando o app entra com o token.
+let pairWatch = null;
+function stopPairWatch(){ clearInterval(pairWatch); pairWatch = null; }
+async function watchPairing(){
+  stopPairWatch();
+  const first = await api('/api/paired'); if (!first) return;
+  pairWatch = setInterval(async () => {
+    if ($('#pair').hidden){ stopPairWatch(); return; }
+    let r = null; try { r = await (await fetch('/api/paired')).json(); } catch(e) {}
+    if (!r || r.n <= first.n) return;
+    stopPairWatch();
+    $('#apkTxt1').hidden = $('#apkTxt2').hidden = true; $('#pairQr').innerHTML = ''; $('#pairUrl').textContent = '';
+    $('#apkOk').hidden = false;
+    setTimeout(() => { $('#pair').hidden = true; }, 2500);
+  }, 1500);
 }
 $('#apkS1').onclick = () => apkStep(1);
 $('#apkS2').onclick = () => apkStep(2);
-$('#pairBtn').onclick = () => openPair('web');
-$('#pairApkBtn').onclick = () => openPair('apk');
-$('#pairClose').onclick = () => { $('#pair').hidden = true; };
+$('#pairBtn').onclick = () => { stopPairWatch(); openPair('web'); };
+$('#pairApkBtn').onclick = async () => { await openPair('apk'); watchPairing(); };
+$('#pairClose').onclick = () => { stopPairWatch(); $('#pair').hidden = true; };
 // No celular (tela estreita e touch) o cartão de conexão não é útil.
 if (window.matchMedia('(pointer:coarse) and (max-width:700px)').matches) $('#pairCard').hidden = true;
 if (location.hash === '#pair'){ history.replaceState(null, '', '/'); openPair('web'); }
+
+// Atualização (só na janela do PC): procura o último release no GitHub só quando você clica.
+if (PC) $('#updCard').hidden = false;
+$('#updCheck').onclick = async () => {
+  const b = $('#updCheck'); b.disabled = true; $('#updGo').hidden = true;
+  $('#updTxt').textContent = 'Procurando a versão mais recente…';
+  const r = await api('/api/update/check');
+  b.disabled = false;
+  if (!r){ $('#updTxt').textContent = 'Não consegui verificar agora. Confira a internet e tente de novo.'; return; }
+  if (!r.newer){ $('#updTxt').textContent = 'Você já tem a versão mais recente (' + r.current + ').'; return; }
+  $('#updTxt').textContent = 'Versão ' + r.latest + ' disponível (você tem a ' + r.current + ').';
+  if (r.canInstall){ $('#updGo').textContent = 'Atualizar para ' + r.latest; $('#updGo').dataset.v = r.latest; $('#updGo').hidden = false; }
+  else $('#updTxt').textContent += ' Baixe o instalador novo na página de Releases do projeto.';
+};
+$('#updGo').onclick = () => {
+  const v = $('#updGo').dataset.v;
+  confirmBox('/?asset=icon-192', 'Atualizar para ' + v + '?',
+    'O Rift Remote baixa a versão nova, fecha, instala e abre de novo sozinho. O celular reconecta sozinho.', async () => {
+      $('#updGo').disabled = $('#updCheck').disabled = true;
+      $('#updTxt').textContent = 'Baixando a versão ' + v + '… (pode levar um minuto)';
+      const r = await api('/api/update/install', {});
+      if (r && r.ok) $('#updTxt').textContent = 'Instalando… o Rift Remote vai fechar e abrir de novo.';
+      else { $('#updGo').disabled = $('#updCheck').disabled = false; $('#updTxt').textContent = 'A atualização não deu certo. Tente de novo.'; }
+    });
+};
 
 // No Chrome do Android (fora do app), oferece o APK se o PC tiver um para entregar.
 const IN_APP = /RiftRemoteApp/.test(navigator.userAgent);
@@ -2801,7 +3076,10 @@ window.addEventListener('unhandledrejection', e => reportErr('promise: ' + ((e.r
 setInterval(() => {
   if (!S || !S.connected) return;
   const dt = (Date.now() - gotAt) / 1000;
-  if (S.phase === 'ChampSelect' && S.champSelect) $('#timer').textContent = S.champSelect.infinite ? '' : Math.max(0, Math.ceil(S.champSelect.timeLeft - dt));
+  if (S.phase === 'ChampSelect' && S.champSelect){
+    const left = S.champSelect.infinite ? '' : Math.max(0, Math.ceil(S.champSelect.timeLeft - dt));
+    $('#timer').textContent = left; $('#turnTime').textContent = left === '' ? '' : left + 's';
+  }
   if (S.phase === 'Matchmaking'){ const s = S.search || {};
     $('#queueSub').textContent = 'Na fila há ' + fmt((s.timeInQueue || 0) + dt) + (s.estimated ? ' · estimado ' + fmt(s.estimated) : ''); }
 }, 250);

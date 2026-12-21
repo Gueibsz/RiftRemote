@@ -139,12 +139,30 @@ class RemoteService : Service() {
         nm.cancel(ID_READY)
         nm.cancel(ID_TURN)
         nm.cancel(ID_SWAP)
+        nm.cancel(ID_INVITE)
         client.dispatcher.executorService.shutdown()
         super.onDestroy()
     }
 
+    private var verifying = false
+
     private fun connect() {
-        if (stopped) return
+        if (stopped || ws != null || verifying) return
+        // O token vai no cookie do WebSocket: antes, confere (sem enviá-lo) que o endereço salvo
+        // ainda é o PC pareado, e não outro aparelho que ficou com o mesmo IP.
+        verifying = true
+        val base = prefs.baseUrl
+        thread {
+            val ok = Api.verify(base, prefs.token) == prefs.pcId
+            main.post {
+                verifying = false
+                if (stopped || ws != null) return@post
+                if (ok) open() else retry()
+            }
+        }
+    }
+
+    private fun open() {
         val req = Request.Builder().url(prefs.wsUrl).header("Cookie", "lc=" + prefs.token).build()
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
@@ -168,6 +186,11 @@ class RemoteService : Service() {
     private fun lost(socket: WebSocket) {
         if (stopped || socket != ws) return
         ws = null
+        retry()
+    }
+
+    private fun retry() {
+        if (stopped) return
         failures++
         updateStatus("Procurando o PC…")
         clearAlerts()
@@ -357,8 +380,8 @@ class ActionReceiver : BroadcastReceiver() {
                 val pending = goAsync()
                 thread {
                     try {
-                        val code = Api.post(prefs.baseUrl, prefs.token, if (accept) "/api/accept" else "/api/decline")
-                        if (code in 200..299) {
+                        val ok = Api.post(prefs.baseUrl, prefs.token, if (accept) "/api/accept" else "/api/decline")
+                        if (ok) {
                             nm.cancel(RemoteService.ID_READY)
                         } else {
                             nm.notify(RemoteService.ID_READY, Notification.Builder(ctx, RemoteService.CH_ALERT)

@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import winreg
 from pathlib import Path
 
@@ -97,6 +98,69 @@ def install(payload, folder, desktop=True, shortcuts=True):
     return target
 
 
+def wait_pid(pid, timeout=60):
+    """Espera o processo do Rift Remote antigo terminar. True se terminou (ou já não existia)."""
+    import ctypes
+
+    k32 = ctypes.windll.kernel32
+    h = k32.OpenProcess(0x00100000, False, int(pid))  # SYNCHRONIZE
+    if not h:
+        return True
+    try:
+        return k32.WaitForSingleObject(h, int(timeout * 1000)) == 0
+    finally:
+        k32.CloseHandle(h)
+
+
+def desktop_dir():
+    """Área de Trabalho do usuário (pode estar no OneDrive)."""
+    import ctypes
+
+    buf = ctypes.create_unicode_buffer(1024)
+    if ctypes.windll.shell32.SHGetFolderPathW(None, 0x10, None, 0, buf) == 0 and buf.value:  # CSIDL_DESKTOPDIRECTORY
+        return Path(buf.value)
+    return None
+
+
+def alert(msg):
+    import ctypes
+
+    ctypes.windll.user32.MessageBoxW(None, msg, APP, 0x10)
+
+
+def run_app(target):
+    # PYINSTALLER_RESET_ENVIRONMENT: o app (também PyInstaller) não herda a pasta temporária do instalador.
+    subprocess.Popen([str(target)], cwd=str(target.parent), close_fds=True,
+                     env=dict(os.environ, PYINSTALLER_RESET_ENVIRONMENT="1"))
+
+
+def update(args, retries=40):
+    """Atualização pedida pelo botão do próprio app: espera ele fechar, instala por cima na mesma pasta
+    (mantendo o atalho da Área de Trabalho só se ele já existia) e abre a versão nova."""
+    folder = Path(args.dir) if args.dir else DEFAULT_DIR
+    wait_pid(args.update)
+    desk = desktop_dir()
+    desktop = bool(desk and (desk / f"{APP}.lnk").exists())
+    target = None
+    for i in range(retries):  # o Windows pode levar alguns segundos para soltar o .exe antigo
+        try:
+            target = install(payload_path(args.payload), folder, desktop, not args.no_shortcuts)
+            break
+        except PermissionError:
+            time.sleep(0.5)
+        except Exception as e:  # sem console: o erro aparece numa caixa
+            alert(f"Não foi possível atualizar o Rift Remote:\n{e}")
+            return 1
+    if target is None:
+        alert("Não consegui atualizar: o Rift Remote ainda está aberto. Feche-o e rode o instalador de novo.")
+        return 1
+    try:
+        run_app(target)
+    except OSError as e:
+        alert(f"Rift Remote atualizado, mas não consegui abri-lo:\n{e}")
+    return 0
+
+
 def payload_path(arg):
     p = Path(arg) if arg else HERE / EXE
     if not p.exists():
@@ -169,18 +233,18 @@ def gui(args):
                        activeforeground=fg, font=("Segoe UI", 10)).pack(anchor="w")
 
     label = "Instalar" if not old else ("Atualizar" if old != ver else "Reinstalar")
+    folder = Path(args.dir) if args.dir else DEFAULT_DIR
 
     def done():
         if v_open.get():
-            subprocess.Popen([str(DEFAULT_DIR / EXE)], cwd=str(DEFAULT_DIR), close_fds=True)
+            run_app(folder / EXE)
         root.destroy()
 
     def do_install():
         b_ok.configure(state="disabled", text="Instalando…")
         root.update()
         try:
-            install(payload_path(args.payload), Path(args.dir) if args.dir else DEFAULT_DIR, v_desk.get(),
-                    not args.no_shortcuts)
+            install(payload_path(args.payload), folder, v_desk.get(), not args.no_shortcuts)
         except PermissionError:
             messagebox.showerror(APP, "O Rift Remote está aberto. Feche a janela dele e clique em Instalar de novo.")
             b_ok.configure(state="normal", text=label)
@@ -190,7 +254,7 @@ def gui(args):
             b_ok.configure(state="normal", text=label)
             return
         opts.pack_forget()
-        sub.configure(text=f"Versão {ver} instalada em {DEFAULT_DIR if not args.dir else args.dir}")
+        sub.configure(text=f"Versão {ver} instalada em {folder}")
         show(text("depois.txt"))
         b_ok.configure(state="normal", text="Concluir", command=done)
         b_no.pack_forget()
@@ -211,7 +275,10 @@ def main():
     ap.add_argument("--no-shortcuts", action="store_true", help="não cria atalhos")
     ap.add_argument("--no-desktop", action="store_true", help="sem atalho na Área de Trabalho")
     ap.add_argument("--payload", help=argparse.SUPPRESS)
+    ap.add_argument("--update", type=int, metavar="PID", help=argparse.SUPPRESS)  # botão "Atualizar" do app
     args = ap.parse_args()
+    if args.update:
+        sys.exit(update(args))
     if args.silent:
         t = install(payload_path(args.payload), Path(args.dir) if args.dir else DEFAULT_DIR,
                     not args.no_desktop, not args.no_shortcuts)

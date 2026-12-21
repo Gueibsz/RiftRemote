@@ -11,7 +11,7 @@ body:
     id: app-version
     attributes:
       label: Versão do Rift Remote
-      description: "Aparece no título do instalador (ex.: 2.4.2)."
+      description: "Aparece no título do instalador (ex.: 2.5.0)."
     validations:
       required: true
   - type: dropdown

@@ -76,7 +76,8 @@ if [ -n "${AGENT:-}" ]; then AGENT_CMD=("$AGENT"); echo "   agente: $AGENT"; els
 AGENT_ARGS=(--host 127.0.0.1 --port "$AGENT_PORT" --lockfile "$LOCK" --token-file "$TOKFILE" --headless --discovery-port "$DISC_PORT"
             --capture-dir "$(winpath "$TMP/captures")")
 # --log-file: o .exe não tem console, então as mensagens vão para arquivo
-"${AGENT_CMD[@]}" "${AGENT_ARGS[@]}" --log-file "$(winpath "$TMP/agent.log")" >/dev/null 2>&1 &
+# RIFT_REMOTE_UPDATE_API: o botão "Atualizar" consulta o release falso do mock, não o GitHub.
+RIFT_REMOTE_UPDATE_API="$MOCK/mock/release" "${AGENT_CMD[@]}" "${AGENT_ARGS[@]}" --log-file "$(winpath "$TMP/agent.log")" >/dev/null 2>&1 &
 AGENT_PID=$!
 wait_for "agente respondendo" "code $BASE/" "401" 15
 TOKEN="$(cat "$TMP/token" 2>/dev/null)"
@@ -109,6 +110,55 @@ echo "-- app Android: ping, descoberta e APK"
 check "/api/ping identifica o app" "$(curl -s -H "X-Token: $TOKEN" "$BASE/api/ping" | py_json "d['app'], len(d['id'])")" "rift-remote 16"
 check "/api/ping sem token = 401" "$(code "$BASE/api/ping")" "401"
 check "id do PC não contém o token" "$(curl -s -H "X-Token: $TOKEN" "$BASE/api/ping" | py_json "'$TOKEN' in json.dumps(d)")" "False"
+# Desafio do app Android: o PC prova que conhece o token sem o celular precisar enviá-lo.
+NONCE="0123456789abcdef0123456789abcdef"
+HELLO="$(curl -s "$BASE/api/hello?n=$NONCE")"
+check "/api/hello responde sem token, com o id do PC" "$(echo "$HELLO" | py_json "d['app'], len(d['id'])")" "rift-remote 16"
+check "/api/hello prova o token (HMAC do desafio)" "$(echo "$HELLO" | py_json "__import__('hmac').new(b'$TOKEN', b'rift-remote-hello:$NONCE', 'sha256').hexdigest() == d['proof']")" "True"
+check "/api/hello não revela o token" "$(echo "$HELLO" | py_json "'$TOKEN' in json.dumps(d)")" "False"
+check "/api/hello com desafio inválido = 400" "$(code "$BASE/api/hello?n=curto")" "400"
+check "/api/hello sem desafio = 400" "$(code "$BASE/api/hello")" "400"
+# Pareamento pela câmera: QR riftremote://pair?u=<link do PC> abre o app Android.
+check "link do QR do app (riftremote://)" "$("$PY" -c "import rift_remote as l; print(l.app_pair_url('http://10.0.0.5:8787/?t=abc'))")" "riftremote://pair?u=http%3A%2F%2F10.0.0.5%3A8787%2F%3Ft%3Dabc"
+check "/api/paired sem token = 401" "$(code "$BASE/api/paired")" "401"
+P0="$(curl -s -b "$JAR" "$BASE/api/paired" | py_json "d['n']")"
+curl -s -o /dev/null -A "Mozilla/5.0 Chrome RiftRemoteApp/2" "$BASE/?t=$TOKEN"
+check "janela do PC percebe o app pareando" "$(curl -s -b "$JAR" "$BASE/api/paired" | py_json "d['n'] - $P0")" "1"
+curl -s -o /dev/null -A "Mozilla/5.0 Chrome" "$BASE/?t=$TOKEN"
+check "navegador comum não conta como app pareado" "$(curl -s -b "$JAR" "$BASE/api/paired" | py_json "d['n'] - $P0")" "1"
+curl -s -o /dev/null -A "RiftRemoteApp/2" "$BASE/?t=errado"
+check "token errado não conta como pareado" "$(curl -s -b "$JAR" "$BASE/api/paired" | py_json "d['n'] - $P0")" "1"
+# Ordem da seleção no celular: escolhas dos campeões, sua escolha, solicitações de troca.
+check "layout: campeões, sua escolha e trocas, nessa ordem" "$(curl -s -b "$JAR" "$BASE/" | "$PY" -c "import re,sys
+h=sys.stdin.read(); o=lambda i: int(re.search(r'id=\"'+i+r'\" class=\"[^\"]*\bo(\d)', h).group(1))
+print(o('pickPanel') < o('teamPanel') < o('mePanel') < o('swapPanel'))")" "True"
+curl -s -b "$JAR" "$BASE/" | grep -q 'id="turnBanner"' && ok "página tem a faixa 'Sua vez'" || bad "página tem a faixa 'Sua vez'"
+
+echo "-- atualização (release falso do mock)"
+check "comparação de versões" "$("$PY" -c "import rift_remote as l; v=l.version_tuple; print(v('v2.10.0') > v('2.9.9'), v('2.4.2') == (2,4,2), v('beta'), v('v1.2'))")" "True True None None"
+check "release sem instalador ou prévio é ignorado" "$("$PY" -c "import rift_remote as l
+print(l.pick_release({'tag_name':'v3.0.0','prerelease':True}), l.pick_release({'tag_name':'v3.0.0','assets':[]})['exe'] == '')")" "None True"
+check "/api/update/check sem token = 401" "$(code "$BASE/api/update/check")" "401"
+check "/api/update/check acha a versão nova" "$(curl -s -b "$JAR" "$BASE/api/update/check" | py_json "d['ok'], d['latest'], d['newer']")" "True 99.0.0 True"
+check "fora do app instalado não oferece instalar" "$(curl -s -b "$JAR" "$BASE/api/update/check" | py_json "d['canInstall']")" "False"
+check "instalar fora do app instalado = 409" "$(code -b "$JAR" -X POST -H 'Content-Type: application/json' -d '{}' "$BASE/api/update/install")" "409"
+check "POST /api/update/install com Origin estranha = 403" "$(code -b "$JAR" -X POST -H 'Origin: http://evil.example' -H 'Content-Type: application/json' -d '{}' "$BASE/api/update/install")" "403"
+UPD="$("$PY" - "$MOCK" "$(winpath "$TMP/upd")" <<'PYEOF'
+import asyncio, sys
+import rift_remote as l
+base, folder = sys.argv[1], sys.argv[2]
+rel = {"version": "99.0.0", "name": "RiftRemote-Setup-99.0.0.exe", "exe": base + "/mock/dl/setup.exe", "sha": base + "/mock/dl/setup.exe.sha256"}
+p = asyncio.run(l.download_update(rel, folder))
+ok = p.read_bytes().startswith(b"MZ")
+try:
+    asyncio.run(l.download_update(dict(rel, sha=base + "/mock/dl/errado.sha256"), folder)); bad = "aceitou"
+except ValueError:
+    bad = "recusou"
+import pathlib
+print(ok, bad, [f.name for f in pathlib.Path(folder).iterdir()])
+PYEOF
+)"
+check "download confere o SHA-256 (certo aceita, errado recusa e não deixa sobra)" "$UPD" "True recusou []"
 DISC="$("$PY" - "$DISC_PORT" <<'PYEOF'
 import json, socket, sys
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
@@ -405,7 +455,7 @@ kill "$MOCK_PID" 2>/dev/null; wait "$MOCK_PID" 2>/dev/null; MOCK_PID=""
 rm -f "$TMP/lockfile"
 wait_for "estado vira 'LoL fechado'" "state \"d['connected']\"" "False" 15
 ANY500=0
-for ep in "GET /api/state" "GET /api/champs" "GET /api/icon/1" "GET /api/icon/999" "GET /" \
+for ep in "GET /api/state" "GET /api/champs" "GET /api/icon/1" "GET /api/icon/999" "GET /" "GET /api/hello?n=$NONCE" "GET /api/paired" "GET /api/update/check" "POST /api/update/install" \
           "GET /api/runes" "GET /api/skins" "GET /api/owned" "GET /api/asset?p=/lol-game-data/assets/v1/x.png"           "POST /api/accept" "POST /api/decline" "POST /api/search" "POST /api/hover" "POST /api/lock" "POST /api/auto"           "POST /api/spells" "POST /api/skin" "POST /api/bench" "POST /api/reroll" "POST /api/swap" "POST /api/intent"           "POST /api/runes/current" "POST /api/runes/save" "POST /api/positions" "POST /api/slots" "POST /api/capture" "POST /api/report" "POST /api/invite" "POST /api/play-again" "POST /api/reconnect"; do
   set -- $ep
   if [ "$1" = GET ]; then c="$(code -b "$JAR" "$BASE$2")"
@@ -421,6 +471,7 @@ start_mock
 wait_for "reconectou quando o LoL voltou" "state \"d['connected']\"" "True" 20
 B64="$(printf 'riot:mock-senha-123' | base64)"
 if grep -q "remote-auth\|mock-senha\|$B64" "$TMP/agent.log"; then bad "log do agente não vaza a senha da LCU"; else ok "log do agente não vaza a senha da LCU"; fi
+if grep -qF -- "$TOKEN" "$TMP/agent.log"; then bad "log do agente não grava o token de pareamento"; else ok "log do agente não grava o token de pareamento"; fi
 check "erros no log escondem Authorization" "$("$PY" -c "import rift_remote as l; print('cmlvd' in l.safe_err(Exception('Authorization: Basic $B64')))")" "False"
 check "nenhum erro de WebSocket com o cliente no log" "$(grep -c 'WSServerHandshakeError' "$TMP/agent.log")" "0"
 
